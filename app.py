@@ -1,6 +1,7 @@
 import io
 import json
 import math
+import os
 import re
 import uuid
 from datetime import date, datetime, time, timedelta
@@ -26,6 +27,8 @@ SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/documents",
 ]
+
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 
 st.set_page_config(
     page_title="autoprov — Confeserfidi",
@@ -148,7 +151,7 @@ def call_apps_script(payload: dict) -> dict:
             url,
             data=json.dumps(payload),
             headers={"Content-Type": "application/json"},
-            timeout=45,
+            timeout=60,
         )
         resp.raise_for_status()
         return resp.json()
@@ -290,7 +293,7 @@ def read_contacts_dataframe(file_obj: dict) -> pd.DataFrame:
         while not done:
             _, done = downloader.next_chunk()
         fh.seek(0)
-        return pd.read_excel(fh)
+        return pd.read_excel(fh, dtype=str)
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -376,6 +379,152 @@ def read_master_sheet_tab(tab_name: str) -> pd.DataFrame:
 
 def drive_image_url(file_id: str) -> str:
     return f"https://lh3.googleusercontent.com/d/{file_id}"
+
+
+# ==============================================================================
+# LOGICA ATECO, FOTO AUTOMATICHE E COLONNE PERSONALIZZAZIONE
+# ==============================================================================
+ATECO_ALIASES = {
+    "codice_ateco",
+    "codice ateco",
+    "ateco",
+    "cod ateco",
+    "cod. ateco",
+    "codice_attivita",
+    "codice attività",
+}
+
+INTESTAZIONE_ALIASES = {
+    "intestazione",
+    "nominativo",
+    "ragione sociale",
+    "ragione_sociale",
+    "denominazione",
+    "azienda",
+    "impresa",
+    "nome",
+}
+
+EMAIL_ALIASES = {
+    "email",
+    "e-mail",
+    "mail",
+    "indirizzo email",
+    "pec",
+}
+
+EXTRA_COLS = [
+    "Codice_ATECO",
+    "Personalizza",
+    "Foto_ATECO_File",
+    "Foto_Match",
+    "Stato_AI",
+    "Zone_AI",
+    "Istruzioni_Ollama",
+    "AI_Testo_Completo",
+    "AI_Intro",
+    "AI_Corpo",
+    "AI_Box_1",
+    "AI_Box_2",
+]
+
+
+def normalize_ateco_code(val) -> str:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return ""
+    s = str(val).strip()
+    if s.endswith(".0") and s[:-2].isdigit():
+        s = s[:-2]
+    digits = re.sub(r"\D", "", s)
+    if len(digits) == 1:
+        return digits.zfill(2)
+    return digits
+
+
+def is_truthy(val) -> bool:
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().upper() in {"TRUE", "VERO", "1", "SI", "SÌ", "YES"}
+
+
+def build_photo_ateco_index(photo_files: list[dict]) -> dict[str, dict]:
+    index: dict[str, dict] = {}
+    for f in photo_files:
+        name = str(f.get("name", "")).strip()
+        if not name.lower().endswith(IMAGE_EXTS):
+            continue
+        stem = os.path.splitext(name)[0].strip().lower()
+        if stem == "generica":
+            index["generica"] = f
+        else:
+            digits = re.sub(r"\D", "", stem)
+            if digits:
+                index[digits] = f
+    return index
+
+
+def match_photo_for_ateco(ateco_code: str, photo_index: dict[str, dict]) -> tuple[str, str, str]:
+    """Restituisce (file_id, file_name, match_label)."""
+    digits = normalize_ateco_code(ateco_code)
+    if len(digits) >= 6 and digits[:6] in photo_index:
+        obj = photo_index[digits[:6]]
+        return obj["id"], obj["name"], "Esatto (6 cifre)"
+    if len(digits) >= 4 and digits[:4] in photo_index:
+        obj = photo_index[digits[:4]]
+        return obj["id"], obj["name"], "Classe (4 cifre)"
+    if len(digits) >= 2 and digits[:2] in photo_index:
+        obj = photo_index[digits[:2]]
+        return obj["id"], obj["name"], "Divisione (2 cifre)"
+    if "generica" in photo_index:
+        obj = photo_index["generica"]
+        return obj["id"], obj["name"], "Generica (fallback)"
+    return "", "", "Nessuna foto"
+
+
+def prepare_segment_dataframe(df_raw: pd.DataFrame) -> pd.DataFrame:
+    df = df_raw.copy()
+    if df.empty:
+        return pd.DataFrame(columns=["Intestazione", "Email"] + EXTRA_COLS)
+
+    col_map = {}
+    ateco_source_col = None
+    int_source_col = None
+    email_source_col = None
+
+    for c in df.columns:
+        low = str(c).strip().lower()
+        if low in ATECO_ALIASES and ateco_source_col is None:
+            ateco_source_col = c
+        elif low in INTESTAZIONE_ALIASES and int_source_col is None:
+            int_source_col = c
+        elif low in EMAIL_ALIASES and email_source_col is None:
+            email_source_col = c
+
+    if "Intestazione" not in df.columns and int_source_col:
+        col_map[int_source_col] = "Intestazione"
+    if "Email" not in df.columns and email_source_col:
+        col_map[email_source_col] = "Email"
+    if "Codice_ATECO" not in df.columns and ateco_source_col:
+        col_map[ateco_source_col] = "Codice_ATECO"
+
+    if col_map:
+        df = df.rename(columns=col_map)
+
+    if "Intestazione" not in df.columns:
+        df["Intestazione"] = df.iloc[:, 0].astype(str) if len(df.columns) > 0 else ""
+    if "Email" not in df.columns:
+        df["Email"] = ""
+
+    for col in EXTRA_COLS:
+        if col not in df.columns:
+            df[col] = False if col == "Personalizza" else ""
+
+    df = df.fillna("")
+    df["Intestazione"] = df["Intestazione"].astype(str).str.strip()
+    df["Email"] = df["Email"].astype(str).str.strip()
+    df["Codice_ATECO"] = df["Codice_ATECO"].apply(normalize_ateco_code)
+    df["Personalizza"] = df["Personalizza"].apply(is_truthy)
+    return df.reset_index(drop=True)
 
 
 # ==============================================================================
@@ -509,9 +658,41 @@ def compute_box_margins(blk: dict) -> str:
     return f"margin-top:{mt}px;margin-bottom:{mb}px;margin-left:0;margin-right:auto;"
 
 
-def build_email_html(blocks, footer_logo_id, footer_logo_w_cm, informative_text, docs_map):
+def build_email_html(
+    blocks,
+    footer_logo_id,
+    footer_logo_w_cm,
+    informative_text,
+    docs_map,
+    override_row: dict | None = None,
+    photo_name_to_id: dict[str, str] | None = None,
+):
     sections = []
     plain_lines = []
+    ov = override_row or {}
+    p_map = photo_name_to_id or {}
+
+    ai_full = str(ov.get("AI_Testo_Completo", "")).strip()
+    ai_intro = str(ov.get("AI_Intro", "")).strip()
+    ai_corpo = str(ov.get("AI_Corpo", "")).strip()
+    ai_box1 = str(ov.get("AI_Box_1", "")).strip()
+    ai_box2 = str(ov.get("AI_Box_2", "")).strip()
+
+    ov_foto_name = str(ov.get("Foto_ATECO_File", "")).strip()
+    ov_foto_id = p_map.get(ov_foto_name, "")
+
+    if ai_full:
+        sections.append(
+            '<div style="width:100%;margin:8px 0 14px 0;padding:10px;background:#FFFFFF;'
+            'border-radius:6px;font-family:Arial,sans-serif;font-size:15px;color:#1E293B;'
+            'line-height:1.55;box-sizing:border-box;">'
+            f"{format_inline_text(ai_full)}</div>"
+        )
+        plain_lines.append(ai_full)
+
+    first_text_replaced = False
+    first_image_replaced = False
+    box_counter = 0
 
     for b in blocks:
         btype = b["type"]
@@ -522,20 +703,34 @@ def build_email_html(blocks, footer_logo_id, footer_logo_w_cm, informative_text,
         h_cm = float(b.get("height_cm", 0.0))
         h_px = cm_to_px(h_cm) if h_cm > 0 else 0
 
+        if ai_full and btype in ("text", "box"):
+            continue
+
         if btype in ("logo", "image"):
             fid = b.get("file_id", "")
+            label_shown = b.get("label", "IMMAGINE")
+            if btype == "image" and not first_image_replaced and ov_foto_id:
+                fid = ov_foto_id
+                label_shown = ov_foto_name or label_shown
+                first_image_replaced = True
             if fid:
                 h_style = f"height:{h_px}px;object-fit:contain;" if h_px > 0 else "height:auto;"
                 sections.append(
                     f'<div style="width:{w_px}px;max-width:100%;{margins_css}text-align:{text_align};">'
-                    f'<img src="{drive_image_url(fid)}" alt="{b.get("label", "")}" '
+                    f'<img src="{drive_image_url(fid)}" alt="{label_shown}" '
                     f'style="display:block;max-width:100%;width:{w_px}px;{h_style}border-radius:4px;" />'
                     f"</div>"
                 )
-                plain_lines.append(f"[{b.get('label', 'IMMAGINE')}: {b.get('file_name', fid)}]")
+                plain_lines.append(f"[{label_shown}]")
 
         elif btype in ("heading", "text"):
             raw_text = b.get("text", "")
+            if btype == "text":
+                if not first_text_replaced and ai_intro:
+                    raw_text = ai_intro
+                    first_text_replaced = True
+                elif ai_corpo:
+                    raw_text = ai_corpo
             html_text = format_inline_text(raw_text)
             bg = b.get("bg_color", "#FFFFFF")
             pad = int(b.get("padding", 6))
@@ -562,16 +757,22 @@ def build_email_html(blocks, footer_logo_id, footer_logo_w_cm, informative_text,
                     f'border-top:{border_w}px solid {border_col};"></div>'
                 )
             else:
+                box_counter += 1
+                box_text = b.get("text", "")
+                if box_counter == 1 and ai_box1:
+                    box_text = ai_box1
+                elif box_counter == 2 and ai_box2:
+                    box_text = ai_box2
                 h_css = f"min-height:{h_px}px;" if h_px > 0 else ""
-                inner = format_inline_text(b.get("text", ""))
+                inner = format_inline_text(box_text)
                 sections.append(
                     f'<div style="width:{w_px}px;max-width:100%;{h_css}{margins_css}'
                     f'background:{bg};border:{border_w}px solid {border_col};border-radius:{radius}px;'
                     f'padding:14px;text-align:{text_align};color:{b.get("text_color", "#0F2942")};'
                     f'font-family:Arial,sans-serif;font-size:14px;box-sizing:border-box;">{inner}</div>'
                 )
-                if b.get("text", "").strip():
-                    plain_lines.append(b.get("text", "").strip())
+                if box_text.strip():
+                    plain_lines.append(box_text.strip())
 
         elif btype == "button":
             btn_text = b.get("text", "Scopri di più")
@@ -625,13 +826,347 @@ def build_email_html(blocks, footer_logo_id, footer_logo_w_cm, informative_text,
     return full_html, "\n\n".join(plain_lines)
 
 
+def inject_row_placeholders(html_str: str, row_dict: dict) -> str:
+    intestazione = str(row_dict.get("Intestazione", "")).strip()
+    out = re.sub(r"\[intestazione nome lista\]", intestazione, html_str, flags=re.IGNORECASE)
+    out = re.sub(r"\{\{nominativo\}\}", intestazione, out, flags=re.IGNORECASE)
+    out = re.sub(r"\{\{codice_ateco\}\}", str(row_dict.get("Codice_ATECO", "")).strip(), out, flags=re.IGNORECASE)
+    return out
+
+
 # ==============================================================================
-# NAVIGAZIONE PRINCIPALE (3 PAGINE)
+# SEZIONE CONDIVISA: MAIL SOCI & MAIL PROSPECT
+# ==============================================================================
+def render_segment_workflow(
+    segment: str,
+    contact_files: list[dict],
+    photo_files: list[dict],
+    informative_text: str,
+    docs_map: dict,
+):
+    is_soci = segment == "SOCI"
+    titolo_sez = "Mail Soci" if is_soci else "Mail Prospect"
+    descr_sez = (
+        "Gestione liste Soci, assegnazione automatica foto ATECO e preparazione personalizzazione (anche con Ollama)."
+        if is_soci
+        else "Gestione liste Prospect, assegnazione automatica foto ATECO e preparazione personalizzazione (anche con Ollama)."
+    )
+
+    st.subheader(titolo_sez)
+    st.caption(descr_sez)
+
+    k_df = f"seg_df_{segment}"
+    k_prev = f"seg_prev_{segment}"
+    k_show_prev = f"seg_show_prev_{segment}"
+    k_ver = f"seg_ver_{segment}"
+    k_zones = f"seg_zones_{segment}"
+    k_instr = f"seg_instr_{segment}"
+    k_auto_photo = f"seg_autophoto_{segment}"
+
+    photo_index = build_photo_ateco_index(photo_files)
+    photo_name_to_id = {f["name"]: f["id"] for f in photo_files}
+    photo_choices = [""] + sorted(photo_name_to_id.keys())
+
+    # 1. Caricamento lista
+    st.markdown("#### 1. Carica o seleziona la lista imprese")
+    c1, c2 = st.columns([1.4, 1.6])
+
+    selected_drive_obj = None
+    with c1:
+        list_opts = ["— Seleziona da Drive —"] + [f["name"] for f in contact_files]
+        chosen_drive = st.selectbox("Lista su Google Drive (Contatti)", list_opts, key=f"sel_drv_{segment}")
+        if chosen_drive != "— Seleziona da Drive —":
+            selected_drive_obj = next((f for f in contact_files if f["name"] == chosen_drive), None)
+            if st.button("Carica lista selezionata da Drive", key=f"btn_ld_drv_{segment}") and selected_drive_obj:
+                with st.spinner("Lettura lista da Drive..."):
+                    df_loaded = read_contacts_dataframe(selected_drive_obj)
+                st.session_state[k_df] = prepare_segment_dataframe(df_loaded)
+                st.session_state[k_show_prev] = False
+                st.success(f"Caricate {len(st.session_state[k_df])} righe da '{chosen_drive}'.")
+
+        master_tab_df = read_master_sheet_tab(segment)
+        if not master_tab_df.empty:
+            if st.button(f"Carica da scheda '{segment}' del Foglio Master", key=f"btn_ld_tab_{segment}"):
+                st.session_state[k_df] = prepare_segment_dataframe(master_tab_df)
+                st.session_state[k_show_prev] = False
+                st.success(f"Caricate {len(st.session_state[k_df])} righe dalla scheda {segment}.")
+
+    with c2:
+        up_file = st.file_uploader(
+            "Oppure carica file Excel (.xlsx) o CSV",
+            type=["xlsx", "xls", "csv"],
+            key=f"up_seg_{segment}",
+        )
+        save_to_drive_too = st.checkbox("Salva anche su Google Drive (cartella Contatti)", value=False, key=f"chk_updrv_{segment}")
+        if up_file is not None and st.button("Importa lista file", key=f"btn_imp_{segment}"):
+            if up_file.name.lower().endswith(".csv"):
+                df_file = pd.read_csv(io.BytesIO(up_file.getvalue()), dtype=str)
+            else:
+                df_file = pd.read_excel(io.BytesIO(up_file.getvalue()), dtype=str)
+            st.session_state[k_df] = prepare_segment_dataframe(df_file)
+            st.session_state[k_show_prev] = False
+            if save_to_drive_too and up_file.name.lower().endswith(".xlsx"):
+                upload_excel_as_sheet(up_file, FOLDER_CONTATTI)
+            st.success(f"Importate {len(st.session_state[k_df])} righe da '{up_file.name}'.")
+
+    df_current: pd.DataFrame | None = st.session_state.get(k_df)
+    if df_current is None or df_current.empty:
+        st.info(f"Carica o seleziona una lista imprese per **{titolo_sez}**.")
+        return
+
+    st.caption(f"Imprese caricate: **{len(df_current)}**")
+
+    # 2. Scelta dove mettere la personalizzazione + indicazioni Ollama + tasto Personalizza in automatico
+    st.markdown("---")
+    st.markdown("#### 2. Imposta personalizzazione (testo + foto ATECO)")
+
+    auto_photo_enabled = st.checkbox(
+        "Personalizza foto in automatico in base al codice ATECO (riutilizza la stessa foto per codici uguali)",
+        value=True,
+        key=f"auto_photo_{segment}",
+    )
+
+    st.markdown("**Dove applicare la personalizzazione testuale:**")
+    z_col1, z_col2, z_col3, z_col4, z_col5 = st.columns(5)
+    with z_col1:
+        opt_tutto = st.checkbox("Intero testo mail", value=False, key=f"z_all_{segment}")
+    with z_col2:
+        opt_intro = st.checkbox("Introduzione", value=False, disabled=opt_tutto, key=f"z_intro_{segment}")
+    with z_col3:
+        opt_corpo = st.checkbox("Singolo corpo", value=False, disabled=opt_tutto, key=f"z_corpo_{segment}")
+    with z_col4:
+        opt_box1 = st.checkbox("Box 1", value=True, disabled=opt_tutto, key=f"z_b1_{segment}")
+    with z_col5:
+        opt_box2 = st.checkbox("Box 2", value=False, disabled=opt_tutto, key=f"z_b2_{segment}")
+
+    zone_list = []
+    if opt_tutto:
+        zone_list = ["TUTTO"]
+    else:
+        if opt_intro:
+            zone_list.append("INTRO")
+        if opt_corpo:
+            zone_list.append("CORPO")
+        if opt_box1:
+            zone_list.append("BOX_1")
+        if opt_box2:
+            zone_list.append("BOX_2")
+    zone_str = ";".join(zone_list)
+
+    default_instr = (
+        "Adatta il testo al settore del codice ATECO dell'impresa in modo chiaro e formale per un Socio Confeserfidi. "
+        "Non inventare tassi, agevolazioni o condizioni non indicate."
+        if is_soci
+        else "Adatta il testo al settore del codice ATECO dell'impresa in modo professionale e diretto per un potenziale cliente. "
+        "Non inventare offerte, tassi o promesse non indicate."
+    )
+    istruzioni_txt = st.text_area(
+        "Indicazioni precise per Ollama (verranno seguite per il testo personalizzato)",
+        value=default_instr,
+        height=95,
+        key=f"instr_area_{segment}",
+    )
+
+    if st.button("✨ Personalizza in automatico", type="primary", key=f"btn_perso_auto_{segment}"):
+        df_work = df_current.copy()
+        df_work["_Foto_Orig"] = df_work["Foto_ATECO_File"].astype(str)
+        df_work["_Match_Orig"] = df_work["Foto_Match"].astype(str)
+
+        # Di default tutte le imprese partono selezionate (casella flaggata)
+        df_work["Personalizza"] = True
+
+        if auto_photo_enabled:
+            matched_names = []
+            matched_labels = []
+            for code in df_work["Codice_ATECO"]:
+                _, fname, mlabel = match_photo_for_ateco(code, photo_index)
+                matched_names.append(fname)
+                matched_labels.append(mlabel)
+            df_work["Foto_ATECO_File"] = matched_names
+            df_work["Foto_Match"] = matched_labels
+
+        st.session_state[k_prev] = df_work
+        st.session_state[k_show_prev] = True
+        st.session_state[k_zones] = zone_str
+        st.session_state[k_instr] = istruzioni_txt.strip()
+        st.session_state[k_auto_photo] = auto_photo_enabled
+        st.session_state[k_ver] = st.session_state.get(k_ver, 0) + 1
+        st.rerun()
+
+    # 3. Anteprima lista con checkbox flaggate di default e scelta singole imprese
+    if not (st.session_state.get(k_show_prev) and k_prev in st.session_state):
+        return
+
+    st.markdown("---")
+    st.markdown("#### 3. Anteprima lista: scegli quali imprese personalizzare")
+    st.caption(
+        "Tutte le caselle sono già flaggate per impostazione predefinita. "
+        "Puoi spuntare o togliere la spunta alle singole imprese e modificare intestazione o foto."
+    )
+
+    df_prev: pd.DataFrame = st.session_state[k_prev]
+    ver = st.session_state.get(k_ver, 0)
+
+    b_all, b_none, _ = st.columns([1, 1, 3])
+    with b_all:
+        if st.button("☑️ Seleziona tutte", key=f"sel_all_{segment}"):
+            df_prev = df_prev.copy()
+            df_prev["Personalizza"] = True
+            st.session_state[k_prev] = df_prev
+            st.session_state[k_ver] = ver + 1
+            st.rerun()
+    with b_none:
+        if st.button("⬜ Deseleziona tutte", key=f"desel_all_{segment}"):
+            df_prev = df_prev.copy()
+            df_prev["Personalizza"] = False
+            st.session_state[k_prev] = df_prev
+            st.session_state[k_ver] = ver + 1
+            st.rerun()
+
+    vis_cols = ["Personalizza", "Intestazione", "Email", "Codice_ATECO", "Foto_ATECO_File", "Foto_Match"]
+    merged_photo_opts = sorted(set(photo_choices + [str(x) for x in df_prev["Foto_ATECO_File"].tolist() if str(x)]))
+
+    edited_df = st.data_editor(
+        df_prev[vis_cols],
+        hide_index=True,
+        use_container_width=True,
+        key=f"ed_list_{segment}_{ver}",
+        disabled=["Email", "Codice_ATECO", "Foto_Match"],
+        column_config={
+            "Personalizza": st.column_config.CheckboxColumn("Personalizza", default=True),
+            "Intestazione": st.column_config.TextColumn("Intestazione"),
+            "Foto_ATECO_File": st.column_config.SelectboxColumn("Foto ATECO", options=merged_photo_opts),
+        },
+    )
+
+    def build_updated_df() -> pd.DataFrame:
+        out = df_prev.copy()
+        for col in ["Personalizza", "Intestazione", "Foto_ATECO_File"]:
+            out[col] = edited_df[col].values
+
+        z_sel = st.session_state.get(k_zones, "")
+        ins_sel = st.session_state.get(k_instr, "")
+        p_flag = st.session_state.get(k_auto_photo, True)
+
+        for idx in out.index:
+            if bool(out.at[idx, "Personalizza"]):
+                out.at[idx, "Zone_AI"] = z_sel
+                out.at[idx, "Istruzioni_Ollama"] = ins_sel
+                if z_sel:
+                    out.at[idx, "Stato_AI"] = "DA_GENERARE"
+                elif p_flag:
+                    out.at[idx, "Stato_AI"] = "FOTO_ASSEGNATA"
+                else:
+                    out.at[idx, "Stato_AI"] = "NON_RICHIESTA"
+            else:
+                out.at[idx, "Foto_ATECO_File"] = out.at[idx, "_Foto_Orig"]
+                out.at[idx, "Foto_Match"] = out.at[idx, "_Match_Orig"]
+                out.at[idx, "Zone_AI"] = ""
+                out.at[idx, "Stato_AI"] = "NON_RICHIESTA"
+
+        return out.drop(columns=["_Foto_Orig", "_Match_Orig"], errors="ignore")
+
+    df_updated = build_updated_df()
+    n_sel = int(edited_df["Personalizza"].sum())
+    n_photo = int((edited_df["Foto_ATECO_File"].astype(str).str.strip() != "").sum())
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Imprese in lista", len(edited_df))
+    m2.metric("Flaggate da personalizzare", n_sel)
+    m3.metric("Con foto ATECO abbinata", n_photo)
+
+    # 4. Anteprima email + ritocco singolo per impresa
+    st.markdown("---")
+    st.markdown("#### 4. Anteprima email e ritocco singola impresa")
+    row_labels = [
+        f"{i + 1}. {r['Intestazione'] or r['Email']} — ATECO: {r['Codice_ATECO'] or 'n/d'} — Foto: {r['Foto_ATECO_File'] or 'nessuna'}"
+        for i, r in df_updated.iterrows()
+    ]
+    sel_i = st.selectbox("Seleziona un'impresa per anteprima e ritocco", range(len(row_labels)), format_func=lambda x: row_labels[x], key=f"sel_row_prev_{segment}")
+    cur_r = df_updated.iloc[sel_i].to_dict()
+
+    c_left, c_right = st.columns([1, 1.3])
+    with c_left:
+        ov_i = st.text_area("AI_Intro (opzionale)", value=str(cur_r.get("AI_Intro", "")), height=65, key=f"t_ai_i_{segment}_{sel_i}")
+        ov_c = st.text_area("AI_Corpo (opzionale)", value=str(cur_r.get("AI_Corpo", "")), height=65, key=f"t_ai_c_{segment}_{sel_i}")
+        ov_b1 = st.text_area("AI_Box_1 (opzionale)", value=str(cur_r.get("AI_Box_1", "")), height=65, key=f"t_ai_b1_{segment}_{sel_i}")
+        ov_b2 = st.text_area("AI_Box_2 (opzionale)", value=str(cur_r.get("AI_Box_2", "")), height=65, key=f"t_ai_b2_{segment}_{sel_i}")
+        ov_all = st.text_area("AI_Testo_Completo (opzionale)", value=str(cur_r.get("AI_Testo_Completo", "")), height=65, key=f"t_ai_all_{segment}_{sel_i}")
+
+        if st.button("Salva ritocco su questa impresa", key=f"btn_save_row_{segment}_{sel_i}"):
+            df_mod = st.session_state[k_prev].copy()
+            df_mod.at[sel_i, "AI_Intro"] = ov_i.strip()
+            df_mod.at[sel_i, "AI_Corpo"] = ov_c.strip()
+            df_mod.at[sel_i, "AI_Box_1"] = ov_b1.strip()
+            df_mod.at[sel_i, "AI_Box_2"] = ov_b2.strip()
+            df_mod.at[sel_i, "AI_Testo_Completo"] = ov_all.strip()
+            st.session_state[k_prev] = df_mod
+            st.success("Testo salvato per questa impresa.")
+            st.rerun()
+
+    with c_right:
+        temp_row = dict(cur_r)
+        temp_row["AI_Intro"] = ov_i.strip()
+        temp_row["AI_Corpo"] = ov_c.strip()
+        temp_row["AI_Box_1"] = ov_b1.strip()
+        temp_row["AI_Box_2"] = ov_b2.strip()
+        temp_row["AI_Testo_Completo"] = ov_all.strip()
+
+        raw_html, _ = build_email_html(
+            st.session_state["blocks"],
+            st.session_state["footer_logo_id"],
+            st.session_state["footer_logo_width_cm"],
+            informative_text,
+            docs_map,
+            override_row=temp_row,
+            photo_name_to_id=photo_name_to_id,
+        )
+        final_row_html = inject_row_placeholders(raw_html, temp_row)
+        components.html(final_row_html, height=580, scrolling=True)
+
+    # 5. Salvataggio su Foglio Master / esportazione / pianificazione automazione
+    st.markdown("---")
+    st.markdown("#### 5. Salva su Foglio Master o pianifica automazione")
+
+    s_col1, s_col2 = st.columns(2)
+    with s_col1:
+        if st.button(f"💾 Salva lista in scheda '{segment}' del Foglio Master", key=f"btn_save_master_{segment}"):
+            with st.spinner(f"Salvataggio scheda {segment}..."):
+                res = call_apps_script(
+                    {
+                        "action": "save_segment_list",
+                        "segment": segment,
+                        "rows": df_updated.to_dict(orient="records"),
+                    }
+                )
+            if res.get("ok"):
+                st.success(f"Salvati {res.get('saved', 0)} record nella scheda {segment}.")
+                st.session_state[k_df] = df_updated
+            else:
+                st.error(f"Errore salvataggio: {res.get('error')}")
+
+    with s_col2:
+        xlsx_buf = io.BytesIO()
+        with pd.ExcelWriter(xlsx_buf, engine="openpyxl") as writer:
+            df_updated.to_excel(writer, index=False, sheet_name=segment)
+        st.download_button(
+            f"⬇️ Scarica {segment} elaborata (.xlsx)",
+            data=xlsx_buf.getvalue(),
+            file_name=f"autoprov_{segment.lower()}_elaborata.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key=f"dl_xlsx_{segment}",
+        )
+
+
+# ==============================================================================
+# NAVIGAZIONE PRINCIPALE (MENU A SINISTRA)
 # ==============================================================================
 pagina = st.sidebar.radio(
     "Menu autoprov",
     [
         "1. Composizione & Automazione",
+        "Mail Soci",
+        "Mail Prospect",
         "2. Lista Automazioni",
         "3. Gestione Trigger & Disiscritti",
     ],
@@ -642,22 +1177,23 @@ if st.sidebar.button("Aggiorna elenchi Drive"):
     read_google_doc_text.clear()
     st.rerun()
 
+contact_files = list_drive_files(
+    FOLDER_CONTATTI,
+    "mimeType='application/vnd.google-apps.spreadsheet' or mimeType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'",
+)
+photo_files = list_drive_files(FOLDER_FOTO, "mimeType contains 'image/'")
+doc_files = list_drive_files(FOLDER_DOCUMENTI)
+saved_templates = list_drive_files(FOLDER_TESTI_MAIL, "mimeType='application/vnd.google-apps.document'")
+
+photo_options = {"— Nessuna immagine —": ""} | {f["name"]: f["id"] for f in photo_files}
+photo_id_to_name = {v: k for k, v in photo_options.items()}
+docs_map = {f["id"]: f for f in doc_files}
+informative_text = read_google_doc_text(get_informative_doc_id())
+
 # ==============================================================================
 # PAGINA 1: COMPOSIZIONE & AUTOMAZIONE
 # ==============================================================================
 if pagina == "1. Composizione & Automazione":
-    contact_files = list_drive_files(
-        FOLDER_CONTATTI,
-        "mimeType='application/vnd.google-apps.spreadsheet' or mimeType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'",
-    )
-    photo_files = list_drive_files(FOLDER_FOTO, "mimeType contains 'image/'")
-    doc_files = list_drive_files(FOLDER_DOCUMENTI)
-    saved_templates = list_drive_files(FOLDER_TESTI_MAIL, "mimeType='application/vnd.google-apps.document'")
-
-    photo_options = {"— Nessuna immagine —": ""} | {f["name"]: f["id"] for f in photo_files}
-    photo_id_to_name = {v: k for k, v in photo_options.items()}
-    docs_map = {f["id"]: f for f in doc_files}
-
     with st.expander("📂 Ricarica un template salvato in precedenza (da Google Docs)", expanded=False):
         if saved_templates:
             tpl_map = {f["name"]: f["id"] for f in saved_templates}
@@ -1063,14 +1599,11 @@ if pagina == "1. Composizione & Automazione":
                 float(st.session_state["footer_logo_width_cm"]),
                 0.5,
             )
-            info_doc_id = get_informative_doc_id()
-            informative_text = read_google_doc_text(info_doc_id)
             if informative_text:
                 st.success("File Google Doc 'Informative' collegato correttamente.")
             else:
                 st.warning("File Google Doc 'Informative' non trovato: condividilo con il Service Account o inserisci INFORMATIVE_DOC_ID nei Secrets.")
 
-    informative_text = read_google_doc_text(get_informative_doc_id())
     final_html, plain_preview = build_email_html(
         st.session_state["blocks"],
         st.session_state["footer_logo_id"],
@@ -1212,6 +1745,16 @@ if pagina == "1. Composizione & Automazione":
                         st.error(f"Errore verso {rcpt}: {r.get('error')}")
                 if ok_count:
                     st.success(f"Inviate {ok_count} email dirette.")
+
+
+# ==============================================================================
+# SEZIONI MAIL SOCI & MAIL PROSPECT
+# ==============================================================================
+elif pagina == "Mail Soci":
+    render_segment_workflow("SOCI", contact_files, photo_files, informative_text, docs_map)
+
+elif pagina == "Mail Prospect":
+    render_segment_workflow("PROSPECT", contact_files, photo_files, informative_text, docs_map)
 
 
 # ==============================================================================
