@@ -14,7 +14,7 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 
 # ==============================================================================
-# CONFIGURAZIONE CARTELLLE GOOGLE DRIVE
+# CONFIGURAZIONE CARTELLE GOOGLE DRIVE
 # ==============================================================================
 FOLDER_CONTATTI = "1EwBgdUrJ4TOsoVlImvhBsN2TVhsYImum"
 FOLDER_FOTO = "1KoUiFpRjhNPwAWpP9n4VR_VhVk9ASzKz"
@@ -183,14 +183,14 @@ def find_file_id_by_name(name_contains: str, mime_type: str):
 
 
 def get_master_sheet_id():
-    sid = st.secrets.get("MASTER_SPREADSHEET_ID", "").strip()
+    sid = str(st.secrets.get("MASTER_SPREADSHEET_ID", "")).strip()
     if sid:
         return sid
     return find_file_id_by_name("autoprov_MASTER", "application/vnd.google-apps.spreadsheet")
 
 
 def get_informative_doc_id():
-    did = st.secrets.get("INFORMATIVE_DOC_ID", "").strip()
+    did = str(st.secrets.get("INFORMATIVE_DOC_ID", "")).strip()
     if did:
         return did
     return find_file_id_by_name("Informative", "application/vnd.google-apps.document")
@@ -348,6 +348,7 @@ def load_template_from_google_doc(doc_id: str):
 def read_master_sheet_tab(tab_name: str) -> pd.DataFrame:
     master_id = get_master_sheet_id()
     if not master_id:
+        st.warning("ID del Foglio Master non trovato (controlla MASTER_SPREADSHEET_ID nei Secrets).")
         return pd.DataFrame()
     try:
         res = (
@@ -359,10 +360,17 @@ def read_master_sheet_tab(tab_name: str) -> pd.DataFrame:
         rows = res.get("values", [])
         if not rows:
             return pd.DataFrame()
-        headers = rows[0]
-        data = [r + [""] * (len(headers) - len(r)) for r in rows[1:]]
+
+        max_cols = max(len(r) for r in rows)
+        raw_headers = list(rows[0]) + [""] * (max_cols - len(rows[0]))
+        headers = [
+            str(h).strip() or f"Col_{i + 1}"
+            for i, h in enumerate(raw_headers)
+        ]
+        data = [list(r) + [""] * (max_cols - len(r)) for r in rows[1:]]
         return pd.DataFrame(data, columns=headers)
-    except Exception:
+    except Exception as exc:
+        st.error(f"Errore lettura scheda '{tab_name}': {exc}")
         return pd.DataFrame()
 
 
