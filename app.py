@@ -379,7 +379,7 @@ def drive_image_url(file_id: str) -> str:
 
 
 # ==============================================================================
-# STATO INIZIALE DELL'EMAIL BUILDER
+# STATO INIZIALE E CALLBACK RIORDINO BLOCCHI
 # ==============================================================================
 def default_blocks():
     return [
@@ -390,6 +390,9 @@ def default_blocks():
             "file_id": "",
             "file_name": "",
             "align": "center",
+            "pos_x_cm": 0.0,
+            "margin_top_cm": 0.2,
+            "margin_bottom_cm": 0.3,
             "width_cm": 5.5,
             "height_cm": 0.0,
         },
@@ -397,31 +400,34 @@ def default_blocks():
             "id": "intestazione",
             "type": "heading",
             "label": "Intestazione",
-            "text": "Spett.le [intestazione nome lista]",
+            "text": "**Spett.le [intestazione nome lista]**",
             "font_family": "Arial, sans-serif",
             "font_size": 22,
             "color": "#0F4C81",
             "bg_color": "#FFFFFF",
-            "bold": True,
-            "italic": False,
-            "underline": False,
             "align": "left",
-            "width_pct": 100,
+            "pos_x_cm": 0.0,
+            "margin_top_cm": 0.2,
+            "margin_bottom_cm": 0.2,
+            "width_cm": 16.5,
+            "height_cm": 0.0,
+            "padding": 6,
         },
         {
             "id": "corpo_1",
             "type": "text",
             "label": "Corpo_1",
-            "text": "Gentile cliente,\nscrivi qui il testo principale della tua comunicazione.",
+            "text": "Gentile cliente,\nscrivi qui il testo principale. Usa **grassetto**, *corsivo* o __sottolineato__ sulle singole parole.",
             "font_family": "Arial, sans-serif",
             "font_size": 15,
             "color": "#1E293B",
             "bg_color": "#FFFFFF",
-            "bold": False,
-            "italic": False,
-            "underline": False,
             "align": "left",
-            "width_pct": 100,
+            "pos_x_cm": 0.0,
+            "margin_top_cm": 0.2,
+            "margin_bottom_cm": 0.3,
+            "width_cm": 16.5,
+            "height_cm": 0.0,
             "padding": 8,
         },
         {
@@ -431,10 +437,34 @@ def default_blocks():
             "file_id": "",
             "file_name": "",
             "align": "center",
+            "pos_x_cm": 0.0,
+            "margin_top_cm": 0.2,
+            "margin_bottom_cm": 0.3,
             "width_cm": 12.0,
             "height_cm": 0.0,
         },
     ]
+
+
+def move_block_up(idx: int):
+    blocks = st.session_state["blocks"]
+    if 0 < idx < len(blocks):
+        blocks[idx - 1], blocks[idx] = blocks[idx], blocks[idx - 1]
+        st.session_state["blocks"] = list(blocks)
+
+
+def move_block_down(idx: int):
+    blocks = st.session_state["blocks"]
+    if 0 <= idx < len(blocks) - 1:
+        blocks[idx + 1], blocks[idx] = blocks[idx], blocks[idx + 1]
+        st.session_state["blocks"] = list(blocks)
+
+
+def delete_block(idx: int):
+    blocks = st.session_state["blocks"]
+    if 0 <= idx < len(blocks):
+        blocks.pop(idx)
+        st.session_state["blocks"] = list(blocks)
 
 
 if "blocks" not in st.session_state:
@@ -448,10 +478,35 @@ if "mail_subject" not in st.session_state:
 
 
 # ==============================================================================
-# COMPILATORE HTML EMAIL (COMPATIBILE GMAIL / OUTLOOK)
+# COMPILATORE HTML EMAIL (POSIZIONAMENTO IN CM + FORMATTAZIONE INLINE)
 # ==============================================================================
 def cm_to_px(cm_val: float) -> int:
-    return max(1, int(round(float(cm_val) * 37.795)))
+    return int(round(float(cm_val) * 37.795))
+
+
+def format_inline_text(raw_text: str) -> str:
+    """Converte **grassetto**, *corsivo*, __sottolineato__ e a capo in HTML inline."""
+    text = str(raw_text or "")
+    text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text, flags=re.DOTALL)
+    text = re.sub(r"__(.+?)__", r"<u>\1</u>", text, flags=re.DOTALL)
+    text = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<i>\1</i>", text, flags=re.DOTALL)
+    return text.replace("\n", "<br>")
+
+
+def compute_box_margins(blk: dict) -> str:
+    align = blk.get("align", "left")
+    pos_x = float(blk.get("pos_x_cm", 0.0))
+    mt = cm_to_px(blk.get("margin_top_cm", 0.2))
+    mb = cm_to_px(blk.get("margin_bottom_cm", 0.2))
+
+    if align == "libero" or pos_x > 0:
+        ml = max(0, cm_to_px(pos_x))
+        return f"margin-top:{mt}px;margin-bottom:{mb}px;margin-left:{ml}px;margin-right:auto;"
+    if align == "center":
+        return f"margin-top:{mt}px;margin-bottom:{mb}px;margin-left:auto;margin-right:auto;"
+    if align == "right":
+        return f"margin-top:{mt}px;margin-bottom:{mb}px;margin-left:auto;margin-right:0;"
+    return f"margin-top:{mt}px;margin-bottom:{mb}px;margin-left:0;margin-right:auto;"
 
 
 def build_email_html(blocks, footer_logo_id, footer_logo_w_cm, informative_text, docs_map):
@@ -460,38 +515,37 @@ def build_email_html(blocks, footer_logo_id, footer_logo_w_cm, informative_text,
 
     for b in blocks:
         btype = b["type"]
-        align = b.get("align", "center")
+        align = b.get("align", "left")
+        text_align = align if align in ("left", "center", "right") else "left"
+        margins_css = compute_box_margins(b)
+        w_px = max(20, cm_to_px(b.get("width_cm", 16.5)))
+        h_cm = float(b.get("height_cm", 0.0))
+        h_px = cm_to_px(h_cm) if h_cm > 0 else 0
 
         if btype in ("logo", "image"):
             fid = b.get("file_id", "")
             if fid:
-                w_px = cm_to_px(b.get("width_cm", 10.0))
-                h_cm = float(b.get("height_cm", 0.0))
-                h_style = f"height:{cm_to_px(h_cm)}px;object-fit:contain;" if h_cm > 0 else "height:auto;"
+                h_style = f"height:{h_px}px;object-fit:contain;" if h_px > 0 else "height:auto;"
                 sections.append(
-                    f'<div style="text-align:{align};margin:12px 0;">'
-                    f'<img src="{drive_image_url(fid)}" alt="{b.get("label","")}" '
-                    f'style="max-width:100%;width:{w_px}px;{h_style}border-radius:4px;" />'
+                    f'<div style="width:{w_px}px;max-width:100%;{margins_css}text-align:{text_align};">'
+                    f'<img src="{drive_image_url(fid)}" alt="{b.get("label", "")}" '
+                    f'style="display:block;max-width:100%;width:{w_px}px;{h_style}border-radius:4px;" />'
                     f"</div>"
                 )
                 plain_lines.append(f"[{b.get('label', 'IMMAGINE')}: {b.get('file_name', fid)}]")
 
         elif btype in ("heading", "text"):
             raw_text = b.get("text", "")
-            html_text = raw_text.replace("\n", "<br>")
-            weight = "bold" if b.get("bold") else "normal"
-            fstyle = "italic" if b.get("italic") else "normal"
-            deco = "underline" if b.get("underline") else "none"
+            html_text = format_inline_text(raw_text)
             bg = b.get("bg_color", "#FFFFFF")
             pad = int(b.get("padding", 6))
-            wpct = int(b.get("width_pct", 100))
-            margin_lr = "0 auto" if align == "center" else ("0 0 0 auto" if align == "right" else "0 auto 0 0")
+            h_css = f"min-height:{h_px}px;" if h_px > 0 else ""
             sections.append(
-                f'<div style="width:{wpct}%;margin:{margin_lr};margin-top:8px;margin-bottom:8px;'
-                f'background:{bg};padding:{pad}px;border-radius:6px;text-align:{align};'
-                f'font-family:{b.get("font_family","Arial, sans-serif")};'
-                f'font-size:{int(b.get("font_size",15))}px;color:{b.get("color","#1E293B")};'
-                f'font-weight:{weight};font-style:{fstyle};text-decoration:{deco};line-height:1.5;">'
+                f'<div style="width:{w_px}px;max-width:100%;{h_css}{margins_css}'
+                f'background:{bg};padding:{pad}px;border-radius:6px;text-align:{text_align};'
+                f'font-family:{b.get("font_family", "Arial, sans-serif")};'
+                f'font-size:{int(b.get("font_size", 15))}px;color:{b.get("color", "#1E293B")};'
+                f'line-height:1.5;box-sizing:border-box;">'
                 f"{html_text}</div>"
             )
             plain_lines.append(raw_text)
@@ -502,22 +556,19 @@ def build_email_html(blocks, footer_logo_id, footer_logo_w_cm, informative_text,
             border_col = b.get("border_color", "#0F4C81")
             border_w = int(b.get("border_width", 2))
             radius = int(b.get("border_radius", 8))
-            wpct = int(b.get("width_pct", 100))
-            h_px = cm_to_px(b.get("height_cm", 1.5)) if float(b.get("height_cm", 0)) > 0 else None
-            margin_lr = "0 auto" if align == "center" else ("0 0 0 auto" if align == "right" else "0 auto 0 0")
             if shape == "line":
                 sections.append(
-                    f'<div style="width:{wpct}%;margin:{margin_lr};margin-top:14px;margin-bottom:14px;'
+                    f'<div style="width:{w_px}px;max-width:100%;{margins_css}'
                     f'border-top:{border_w}px solid {border_col};"></div>'
                 )
             else:
-                h_css = f"min-height:{h_px}px;" if h_px else ""
-                inner = b.get("text", "").replace("\n", "<br>")
+                h_css = f"min-height:{h_px}px;" if h_px > 0 else ""
+                inner = format_inline_text(b.get("text", ""))
                 sections.append(
-                    f'<div style="width:{wpct}%;{h_css}margin:{margin_lr};margin-top:10px;margin-bottom:10px;'
+                    f'<div style="width:{w_px}px;max-width:100%;{h_css}{margins_css}'
                     f'background:{bg};border:{border_w}px solid {border_col};border-radius:{radius}px;'
-                    f'padding:14px;text-align:{align};color:{b.get("text_color","#0F2942")};'
-                    f'font-family:Arial,sans-serif;font-size:14px;">{inner}</div>'
+                    f'padding:14px;text-align:{text_align};color:{b.get("text_color", "#0F2942")};'
+                    f'font-family:Arial,sans-serif;font-size:14px;box-sizing:border-box;">{inner}</div>'
                 )
                 if b.get("text", "").strip():
                     plain_lines.append(b.get("text", "").strip())
@@ -526,26 +577,24 @@ def build_email_html(blocks, footer_logo_id, footer_logo_w_cm, informative_text,
             btn_text = b.get("text", "Scopri di più")
             bg = b.get("bg_color", "#0F4C81")
             fg = b.get("text_color", "#FFFFFF")
-            w_px = cm_to_px(b.get("width_cm", 6.0))
-            h_px = cm_to_px(b.get("height_cm", 1.2))
+            btn_h_px = max(24, h_px if h_px > 0 else cm_to_px(1.2))
             link_type = b.get("link_type", "url")
             href = b.get("url", "#")
             if link_type == "drive_doc" and b.get("doc_id"):
                 doc_obj = docs_map.get(b["doc_id"])
                 href = doc_obj["webViewLink"] if doc_obj else f"https://drive.google.com/file/d/{b['doc_id']}/view"
             sections.append(
-                f'<div style="text-align:{align};margin:16px 0;">'
-                f'<a href="{href}" target="_blank" style="display:inline-block;width:{w_px}px;height:{h_px}px;'
-                f'line-height:{h_px}px;background:{bg};color:{fg};text-decoration:none;font-weight:bold;'
+                f'<div style="width:{w_px}px;max-width:100%;{margins_css}text-align:center;">'
+                f'<a href="{href}" target="_blank" style="display:block;width:100%;height:{btn_h_px}px;'
+                f'line-height:{btn_h_px}px;background:{bg};color:{fg};text-decoration:none;font-weight:bold;'
                 f'font-family:Arial,sans-serif;font-size:15px;border-radius:6px;text-align:center;">'
                 f"{btn_text}</a></div>"
             )
             plain_lines.append(f"[PULSANTE: {btn_text} -> {href}]")
 
-    # Footer: Logo finale + Informative + Disiscrizione
     footer_parts = []
     if footer_logo_id:
-        fw_px = cm_to_px(footer_logo_w_cm)
+        fw_px = max(20, cm_to_px(footer_logo_w_cm))
         footer_parts.append(
             f'<div style="text-align:center;margin-bottom:10px;">'
             f'<img src="{drive_image_url(footer_logo_id)}" style="max-width:100%;width:{fw_px}px;height:auto;" />'
@@ -566,8 +615,8 @@ def build_email_html(blocks, footer_logo_id, footer_logo_w_cm, informative_text,
     )
 
     full_html = (
-        '<div style="max-width:680px;margin:0 auto;background:#FFFFFF;border:1px solid #D6E4F0;'
-        'border-radius:10px;padding:24px;font-family:Arial,sans-serif;">'
+        '<div style="width:680px;max-width:100%;margin:0 auto;background:#FFFFFF;border:1px solid #D6E4F0;'
+        'border-radius:10px;padding:24px;font-family:Arial,sans-serif;box-sizing:border-box;">'
         + "".join(sections)
         + '<div style="margin-top:24px;padding-top:16px;border-top:1px solid #D6E4F0;">'
         + "".join(footer_parts)
@@ -609,7 +658,7 @@ if pagina == "1. Composizione & Automazione":
     photo_id_to_name = {v: k for k, v in photo_options.items()}
     docs_map = {f["id"]: f for f in doc_files}
 
-    with st.expander("📂 Ricarica una mail salvata in precedenza (da Google Docs)", expanded=False):
+    with st.expander("📂 Ricarica un template salvato in precedenza (da Google Docs)", expanded=False):
         if saved_templates:
             tpl_map = {f["name"]: f["id"] for f in saved_templates}
             sel_tpl_name = st.selectbox("Seleziona template salvato", list(tpl_map.keys()))
@@ -696,7 +745,11 @@ if pagina == "1. Composizione & Automazione":
 
     st.markdown("---")
 
-    st.markdown("### 2. Composizione Layout Email (Editor a Blocchi + Anteprima Live)")
+    st.markdown("### 2. Composizione Layout Email (Misure in cm + Formattazione singole parole)")
+    st.caption(
+        "Larghezza foglio email: ~17 cm. Usa **grassetto**, *corsivo*, __sottolineato__ sulle singole parole. "
+        "Imposta 'Da sx (cm)' o scegli allineamento rapido per spostare ogni elemento dove preferisci."
+    )
 
     add_c1, add_c2, add_c3, add_c4, add_c5 = st.columns(5)
     with add_c1:
@@ -712,11 +765,12 @@ if pagina == "1. Composizione & Automazione":
                     "font_size": 15,
                     "color": "#1E293B",
                     "bg_color": "#FFFFFF",
-                    "bold": False,
-                    "italic": False,
-                    "underline": False,
                     "align": "left",
-                    "width_pct": 100,
+                    "pos_x_cm": 0.0,
+                    "margin_top_cm": 0.2,
+                    "margin_bottom_cm": 0.2,
+                    "width_cm": 16.5,
+                    "height_cm": 0.0,
                     "padding": 8,
                 }
             )
@@ -732,6 +786,9 @@ if pagina == "1. Composizione & Automazione":
                     "file_id": "",
                     "file_name": "",
                     "align": "center",
+                    "pos_x_cm": 0.0,
+                    "margin_top_cm": 0.2,
+                    "margin_bottom_cm": 0.3,
                     "width_cm": 10.0,
                     "height_cm": 0.0,
                 }
@@ -745,15 +802,18 @@ if pagina == "1. Composizione & Automazione":
                     "type": "box",
                     "label": "Box / Forma",
                     "shape": "box",
-                    "text": "Riquadro evidenziato",
+                    "text": "Riquadro **evidenziato**",
                     "bg_color": "#E3EEF8",
                     "border_color": "#0F4C81",
                     "text_color": "#0F2942",
                     "border_width": 2,
                     "border_radius": 8,
-                    "width_pct": 100,
-                    "height_cm": 1.5,
                     "align": "center",
+                    "pos_x_cm": 0.0,
+                    "margin_top_cm": 0.2,
+                    "margin_bottom_cm": 0.3,
+                    "width_cm": 16.5,
+                    "height_cm": 1.5,
                 }
             )
             st.rerun()
@@ -767,9 +827,12 @@ if pagina == "1. Composizione & Automazione":
                     "text": "Scarica documento",
                     "bg_color": "#0F4C81",
                     "text_color": "#FFFFFF",
+                    "align": "center",
+                    "pos_x_cm": 0.0,
+                    "margin_top_cm": 0.3,
+                    "margin_bottom_cm": 0.3,
                     "width_cm": 6.0,
                     "height_cm": 1.2,
-                    "align": "center",
                     "link_type": "url",
                     "url": "https://www.confeserfidi.it",
                     "doc_id": "",
@@ -786,27 +849,96 @@ if pagina == "1. Composizione & Automazione":
     with ed_col:
         blocks = st.session_state["blocks"]
         for i, blk in enumerate(blocks):
-            with st.expander(f"{i+1}. {blk['label']}", expanded=(i < 3)):
+            with st.expander(f"{i + 1}. {blk['label']}", expanded=(i < 3)):
                 m1, m2, m3, m4 = st.columns([1, 1, 2, 1])
                 with m1:
-                    if st.button("⬆️ Su", key=f"up_{blk['id']}") and i > 0:
-                        blocks[i - 1], blocks[i] = blocks[i], blocks[i - 1]
-                        st.rerun()
+                    st.button(
+                        "⬆️ Su",
+                        key=f"up_{blk['id']}",
+                        on_click=move_block_up,
+                        args=(i,),
+                        disabled=(i == 0),
+                    )
                 with m2:
-                    if st.button("⬇️ Giù", key=f"dn_{blk['id']}") and i < len(blocks) - 1:
-                        blocks[i + 1], blocks[i] = blocks[i], blocks[i + 1]
-                        st.rerun()
+                    st.button(
+                        "⬇️ Giù",
+                        key=f"dn_{blk['id']}",
+                        on_click=move_block_down,
+                        args=(i,),
+                        disabled=(i == len(blocks) - 1),
+                    )
                 with m3:
+                    align_opts = ["left", "center", "right", "libero"]
+                    cur_al = blk.get("align", "left")
+                    if cur_al not in align_opts:
+                        cur_al = "left"
                     blk["align"] = st.selectbox(
-                        "Posizione orizzontale",
-                        ["left", "center", "right"],
-                        index=["left", "center", "right"].index(blk.get("align", "center")),
+                        "Allineamento",
+                        align_opts,
+                        index=align_opts.index(cur_al),
+                        format_func=lambda x: {
+                            "left": "Sinistra",
+                            "center": "Centro",
+                            "right": "Destra",
+                            "libero": "Libero (usa cm da sinistra)",
+                        }[x],
                         key=f"al_{blk['id']}",
                     )
                 with m4:
-                    if st.button("🗑️", key=f"del_{blk['id']}"):
-                        blocks.pop(i)
-                        st.rerun()
+                    st.button(
+                        "🗑️",
+                        key=f"del_{blk['id']}",
+                        on_click=delete_block,
+                        args=(i,),
+                    )
+
+                p1, p2, p3, p4, p5 = st.columns(5)
+                with p1:
+                    blk["pos_x_cm"] = st.number_input(
+                        "Da sx (cm)",
+                        0.0,
+                        16.0,
+                        float(blk.get("pos_x_cm", 0.0)),
+                        0.2,
+                        key=f"px_{blk['id']}",
+                    )
+                with p2:
+                    blk["margin_top_cm"] = st.number_input(
+                        "Sopra (cm)",
+                        -3.0,
+                        15.0,
+                        float(blk.get("margin_top_cm", 0.2)),
+                        0.2,
+                        key=f"mt_{blk['id']}",
+                    )
+                with p3:
+                    blk["margin_bottom_cm"] = st.number_input(
+                        "Sotto (cm)",
+                        0.0,
+                        10.0,
+                        float(blk.get("margin_bottom_cm", 0.2)),
+                        0.2,
+                        key=f"mb_{blk['id']}",
+                    )
+                with p4:
+                    default_w = float(blk.get("width_cm", 10.0 if blk["type"] in ("logo", "image") else 16.5))
+                    blk["width_cm"] = st.number_input(
+                        "Largh. (cm)",
+                        1.0,
+                        17.0,
+                        min(17.0, max(1.0, default_w)),
+                        0.2,
+                        key=f"w_{blk['id']}",
+                    )
+                with p5:
+                    blk["height_cm"] = st.number_input(
+                        "Alt. (cm, 0=auto)",
+                        0.0,
+                        20.0,
+                        float(blk.get("height_cm", 0.0)),
+                        0.2,
+                        key=f"h_{blk['id']}",
+                    )
 
                 if blk["type"] in ("logo", "image"):
                     cur_name = photo_id_to_name.get(blk.get("file_id", ""), "— Nessuna immagine —")
@@ -818,65 +950,82 @@ if pagina == "1. Composizione & Automazione":
                     )
                     blk["file_id"] = photo_options[sel_p]
                     blk["file_name"] = sel_p
-                    w1, h1 = st.columns(2)
-                    with w1:
-                        blk["width_cm"] = st.number_input("Larghezza (cm)", 1.0, 20.0, float(blk.get("width_cm", 10.0)), 0.5, key=f"w_{blk['id']}")
-                    with h1:
-                        blk["height_cm"] = st.number_input("Altezza (cm, 0 = auto)", 0.0, 20.0, float(blk.get("height_cm", 0.0)), 0.5, key=f"h_{blk['id']}")
 
                 elif blk["type"] in ("heading", "text"):
-                    blk["text"] = st.text_area("Testo", value=blk.get("text", ""), height=90, key=f"txt_{blk['id']}")
+                    blk["text"] = st.text_area(
+                        "Testo (usa **grassetto**, *corsivo*, __sottolineato__ sulle singole parole)",
+                        value=blk.get("text", ""),
+                        height=100,
+                        key=f"txt_{blk['id']}",
+                    )
                     f1, f2, f3, f4 = st.columns(4)
                     with f1:
-                        fonts = ["Arial, sans-serif", "Georgia, serif", "Verdana, sans-serif", "Tahoma, sans-serif", "'Trebuchet MS', sans-serif"]
-                        blk["font_family"] = st.selectbox("Font", fonts, index=fonts.index(blk.get("font_family", fonts[0])) if blk.get("font_family") in fonts else 0, key=f"ff_{blk['id']}")
+                        fonts = [
+                            "Arial, sans-serif",
+                            "Georgia, serif",
+                            "Verdana, sans-serif",
+                            "Tahoma, sans-serif",
+                            "'Trebuchet MS', sans-serif",
+                        ]
+                        cur_ff = blk.get("font_family", fonts[0])
+                        blk["font_family"] = st.selectbox(
+                            "Font",
+                            fonts,
+                            index=fonts.index(cur_ff) if cur_ff in fonts else 0,
+                            key=f"ff_{blk['id']}",
+                        )
                     with f2:
-                        blk["font_size"] = st.number_input("Dimensione (px)", 10, 48, int(blk.get("font_size", 15)), key=f"fs_{blk['id']}")
+                        blk["font_size"] = st.number_input(
+                            "Dim. (px)",
+                            10,
+                            48,
+                            int(blk.get("font_size", 15)),
+                            key=f"fs_{blk['id']}",
+                        )
                     with f3:
-                        blk["color"] = st.color_picker("Colore testo", blk.get("color", "#1E293B"), key=f"col_{blk['id']}")
+                        blk["color"] = st.color_picker(
+                            "Colore testo",
+                            blk.get("color", "#1E293B"),
+                            key=f"col_{blk['id']}",
+                        )
                     with f4:
-                        blk["bg_color"] = st.color_picker("Sfondo", blk.get("bg_color", "#FFFFFF"), key=f"bg_{blk['id']}")
-
-                    s1, s2, s3, s4 = st.columns(4)
-                    with s1:
-                        blk["bold"] = st.checkbox("Grassetto", value=bool(blk.get("bold", False)), key=f"b_{blk['id']}")
-                    with s2:
-                        blk["italic"] = st.checkbox("Corsivo", value=bool(blk.get("italic", False)), key=f"it_{blk['id']}")
-                    with s3:
-                        blk["underline"] = st.checkbox("Sottolineato", value=bool(blk.get("underline", False)), key=f"u_{blk['id']}")
-                    with s4:
-                        blk["width_pct"] = st.slider("Larghezza %", 30, 100, int(blk.get("width_pct", 100)), key=f"wp_{blk['id']}")
+                        blk["bg_color"] = st.color_picker(
+                            "Sfondo",
+                            blk.get("bg_color", "#FFFFFF"),
+                            key=f"bg_{blk['id']}",
+                        )
 
                 elif blk["type"] == "box":
-                    blk["shape"] = st.selectbox("Tipo elemento", ["box", "line"], index=0 if blk.get("shape") == "box" else 1, key=f"sh_{blk['id']}")
+                    blk["shape"] = st.selectbox(
+                        "Tipo elemento",
+                        ["box", "line"],
+                        index=0 if blk.get("shape") == "box" else 1,
+                        key=f"sh_{blk['id']}",
+                    )
                     if blk["shape"] == "box":
-                        blk["text"] = st.text_area("Testo interno (opzionale)", value=blk.get("text", ""), height=65, key=f"btxt_{blk['id']}")
-                    bc1, bc2, bc3 = st.columns(3)
+                        blk["text"] = st.text_area(
+                            "Testo interno (supporta **grassetto**, *corsivo*, __sottolineato__)",
+                            value=blk.get("text", ""),
+                            height=65,
+                            key=f"btxt_{blk['id']}",
+                        )
+                    bc1, bc2, bc3, bc4 = st.columns(4)
                     with bc1:
-                        blk["bg_color"] = st.color_picker("Colore sfondo", blk.get("bg_color", "#E3EEF8"), key=f"bbg_{blk['id']}")
+                        blk["bg_color"] = st.color_picker("Sfondo", blk.get("bg_color", "#E3EEF8"), key=f"bbg_{blk['id']}")
                     with bc2:
-                        blk["border_color"] = st.color_picker("Colore linea/bordo", blk.get("border_color", "#0F4C81"), key=f"bbd_{blk['id']}")
+                        blk["border_color"] = st.color_picker("Bordo/Linea", blk.get("border_color", "#0F4C81"), key=f"bbd_{blk['id']}")
                     with bc3:
-                        blk["text_color"] = st.color_picker("Colore testo", blk.get("text_color", "#0F2942"), key=f"btc_{blk['id']}")
-                    bd1, bd2, bd3 = st.columns(3)
-                    with bd1:
-                        blk["width_pct"] = st.slider("Larghezza %", 20, 100, int(blk.get("width_pct", 100)), key=f"bwp_{blk['id']}")
-                    with bd2:
-                        blk["height_cm"] = st.number_input("Altezza min (cm)", 0.0, 15.0, float(blk.get("height_cm", 1.5)), 0.2, key=f"bh_{blk['id']}")
-                    with bd3:
-                        blk["border_width"] = st.number_input("Spessore bordo (px)", 1, 10, int(blk.get("border_width", 2)), key=f"bbw_{blk['id']}")
+                        blk["text_color"] = st.color_picker("Testo", blk.get("text_color", "#0F2942"), key=f"btc_{blk['id']}")
+                    with bc4:
+                        blk["border_width"] = st.number_input("Spessore (px)", 1, 10, int(blk.get("border_width", 2)), key=f"bbw_{blk['id']}")
 
                 elif blk["type"] == "button":
                     blk["text"] = st.text_input("Testo del tasto", value=blk.get("text", "Clicca qui"), key=f"bt_{blk['id']}")
-                    bt1, bt2, bt3, bt4 = st.columns(4)
+                    bt1, bt2 = st.columns(2)
                     with bt1:
                         blk["bg_color"] = st.color_picker("Sfondo tasto", blk.get("bg_color", "#0F4C81"), key=f"btbg_{blk['id']}")
                     with bt2:
                         blk["text_color"] = st.color_picker("Colore testo", blk.get("text_color", "#FFFFFF"), key=f"btfg_{blk['id']}")
-                    with bt3:
-                        blk["width_cm"] = st.number_input("Larghezza (cm)", 2.0, 16.0, float(blk.get("width_cm", 6.0)), 0.2, key=f"btw_{blk['id']}")
-                    with bt4:
-                        blk["height_cm"] = st.number_input("Altezza (cm)", 0.6, 5.0, float(blk.get("height_cm", 1.2)), 0.1, key=f"bth_{blk['id']}")
 
                     blk["link_type"] = st.radio(
                         "Destinazione del tasto",
@@ -891,14 +1040,29 @@ if pagina == "1. Composizione & Automazione":
                         doc_opts = {"— Seleziona documento —": ""} | {f["name"]: f["id"] for f in doc_files}
                         doc_id_to_name = {v: k for k, v in doc_opts.items()}
                         cur_d = doc_id_to_name.get(blk.get("doc_id", ""), "— Seleziona documento —")
-                        sel_d = st.selectbox("Documento su Drive", list(doc_opts.keys()), index=list(doc_opts.keys()).index(cur_d) if cur_d in doc_opts else 0, key=f"btd_{blk['id']}")
+                        sel_d = st.selectbox(
+                            "Documento su Drive",
+                            list(doc_opts.keys()),
+                            index=list(doc_opts.keys()).index(cur_d) if cur_d in doc_opts else 0,
+                            key=f"btd_{blk['id']}",
+                        )
                         blk["doc_id"] = doc_opts[sel_d]
 
         with st.expander("Footer (Logo finale + Informative automatiche)", expanded=False):
             cur_fl = photo_id_to_name.get(st.session_state["footer_logo_id"], "— Nessuna immagine —")
-            sel_fl = st.selectbox("Logo finale", list(photo_options.keys()), index=list(photo_options.keys()).index(cur_fl) if cur_fl in photo_options else 0)
+            sel_fl = st.selectbox(
+                "Logo finale",
+                list(photo_options.keys()),
+                index=list(photo_options.keys()).index(cur_fl) if cur_fl in photo_options else 0,
+            )
             st.session_state["footer_logo_id"] = photo_options[sel_fl]
-            st.session_state["footer_logo_width_cm"] = st.number_input("Larghezza logo finale (cm)", 1.0, 15.0, float(st.session_state["footer_logo_width_cm"]), 0.5)
+            st.session_state["footer_logo_width_cm"] = st.number_input(
+                "Larghezza logo finale (cm)",
+                1.0,
+                15.0,
+                float(st.session_state["footer_logo_width_cm"]),
+                0.5,
+            )
             info_doc_id = get_informative_doc_id()
             informative_text = read_google_doc_text(info_doc_id)
             if informative_text:
@@ -918,7 +1082,7 @@ if pagina == "1. Composizione & Automazione":
     with prev_col:
         st.markdown("**Anteprima Live della Mail**")
         st.caption(f"Oggetto: {st.session_state['mail_subject']}")
-        components.html(final_html, height=620, scrolling=True)
+        components.html(final_html, height=640, scrolling=True)
 
     st.markdown("---")
 
@@ -926,8 +1090,8 @@ if pagina == "1. Composizione & Automazione":
 
     t1, t2 = st.columns(2)
     with t1:
-        tpl_title = st.text_input("Nome file Google Doc da salvare su Drive", value=f"Mail_{date.today().isoformat()}")
-        if st.button("💾 Salva solo il template su Google Docs"):
+        tpl_title = st.text_input("Nome Template Google Doc da salvare su Drive", value=f"Template_{date.today().isoformat()}")
+        if st.button("💾 Salva template riutilizzabile su Google Docs"):
             state_payload = {
                 "subject": st.session_state["mail_subject"],
                 "blocks": st.session_state["blocks"],
@@ -935,7 +1099,7 @@ if pagina == "1. Composizione & Automazione":
                 "footer_logo_width_cm": st.session_state["footer_logo_width_cm"],
             }
             saved = save_template_to_google_doc(tpl_title, state_payload, plain_preview)
-            st.success(f"Salvato su Drive: [{saved['name']}]({saved['webViewLink']})")
+            st.success(f"Template salvato su Drive: [{saved['name']}]({saved['webViewLink']})")
 
     with t2:
         test_email = st.text_input("Indirizzo per Mail di Prova", value=st.session_state.get("user_email", ""), placeholder="tua.mail@confeserfidi.it")
