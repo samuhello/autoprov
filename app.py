@@ -263,14 +263,24 @@ def read_contacts_dataframe(file_obj: dict) -> pd.DataFrame:
         res = (
             sheets_service.spreadsheets()
             .values()
-            .get(spreadsheetId=file_obj["id"], range=f"'{first_sheet}'!A1:Z5000")
+            .get(spreadsheetId=file_obj["id"], range=f"'{first_sheet}'!A1:ZZ5000")
             .execute()
         )
         rows = res.get("values", [])
         if not rows:
             return pd.DataFrame()
-        headers = rows[0]
-        data = [r + [""] * (len(headers) - len(r)) for r in rows[1:]]
+
+        max_cols = max(len(r) for r in rows)
+        raw_headers = list(rows[0]) + [""] * (max_cols - len(rows[0]))
+        headers = []
+        seen = {}
+        for i, h in enumerate(raw_headers):
+            base = str(h).strip() or f"Colonna_{i + 1}"
+            cnt = seen.get(base, 0) + 1
+            seen[base] = cnt
+            headers.append(base if cnt == 1 else f"{base}_{cnt}")
+
+        data = [list(r) + [""] * (max_cols - len(r)) for r in rows[1:]]
         return pd.DataFrame(data, columns=headers)
     else:
         request = drive_service.files().get_media(fileId=file_obj["id"])
@@ -305,23 +315,23 @@ def read_google_doc_text(doc_id: str) -> str:
 
 def save_template_to_google_doc(title: str, state_payload: dict, plain_preview: str):
     safe_title = title.strip() or f"Template_{datetime.now().strftime('%Y%m%d_%H%M')}"
-    meta = {
-        "name": safe_title,
-        "parents": [FOLDER_TESTI_MAIL],
-        "mimeType": "application/vnd.google-apps.document",
-        "description": json.dumps(state_payload, ensure_ascii=False),
-    }
-    created = drive_service.files().create(body=meta, fields="id, name, webViewLink").execute()
-    doc_id = created["id"]
-
-    if plain_preview.strip():
-        docs_service.documents().batchUpdate(
-            documentId=doc_id,
-            body={"requests": [{"insertText": {"location": {"index": 1}, "text": plain_preview}}]},
-        ).execute()
-
+    res = call_apps_script(
+        {
+            "action": "save_template_doc",
+            "folder_id": FOLDER_TESTI_MAIL,
+            "title": safe_title,
+            "state_payload": state_payload,
+            "plain_preview": plain_preview,
+        }
+    )
+    if not res.get("ok") or not res.get("id"):
+        raise RuntimeError(f"Errore salvataggio Google Doc tramite Apps Script: {res.get('error')}")
     list_drive_files.clear()
-    return created
+    return {
+        "id": res["id"],
+        "name": res.get("name", safe_title),
+        "webViewLink": res.get("webViewLink", f"https://docs.google.com/document/d/{res['id']}/edit"),
+    }
 
 
 def load_template_from_google_doc(doc_id: str):
@@ -579,7 +589,6 @@ if st.sidebar.button("Aggiorna elenchi Drive"):
 # PAGINA 1: COMPOSIZIONE & AUTOMAZIONE
 # ==============================================================================
 if pagina == "1. Composizione & Automazione":
-    # Carica elenchi dalle 4 cartelle Drive
     contact_files = list_drive_files(
         FOLDER_CONTATTI,
         "mimeType='application/vnd.google-apps.spreadsheet' or mimeType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'",
@@ -592,7 +601,6 @@ if pagina == "1. Composizione & Automazione":
     photo_id_to_name = {v: k for k, v in photo_options.items()}
     docs_map = {f["id"]: f for f in doc_files}
 
-    # --- Ricarica template salvato su Google Docs ---
     with st.expander("📂 Ricarica una mail salvata in precedenza (da Google Docs)", expanded=False):
         if saved_templates:
             tpl_map = {f["name"]: f["id"] for f in saved_templates}
@@ -611,7 +619,6 @@ if pagina == "1. Composizione & Automazione":
         else:
             st.info("Nessun template salvato nella cartella Testi Mail su Drive.")
 
-    # --- SEZIONE A: DESTINATARI E LISTE CONTATTI ---
     st.markdown("### 1. Destinatari, Liste Contatti e Libreria Foto")
     col_list, col_photo = st.columns(2)
 
@@ -681,7 +688,6 @@ if pagina == "1. Composizione & Automazione":
 
     st.markdown("---")
 
-    # --- SEZIONE B: EMAIL BUILDER MODULARE + ANTEPRIMA LIVE ---
     st.markdown("### 2. Composizione Layout Email (Editor a Blocchi + Anteprima Live)")
 
     add_c1, add_c2, add_c3, add_c4, add_c5 = st.columns(5)
@@ -880,7 +886,6 @@ if pagina == "1. Composizione & Automazione":
                         sel_d = st.selectbox("Documento su Drive", list(doc_opts.keys()), index=list(doc_opts.keys()).index(cur_d) if cur_d in doc_opts else 0, key=f"btd_{blk['id']}")
                         blk["doc_id"] = doc_opts[sel_d]
 
-        # Footer configurabile
         with st.expander("Footer (Logo finale + Informative automatiche)", expanded=False):
             cur_fl = photo_id_to_name.get(st.session_state["footer_logo_id"], "— Nessuna immagine —")
             sel_fl = st.selectbox("Logo finale", list(photo_options.keys()), index=list(photo_options.keys()).index(cur_fl) if cur_fl in photo_options else 0)
@@ -909,7 +914,6 @@ if pagina == "1. Composizione & Automazione":
 
     st.markdown("---")
 
-    # --- SEZIONE C: SALVATAGGIO, PROVA E PIANIFICAZIONE AUTOMAZIONE ---
     st.markdown("### 3. Salvataggio Template, Mail di Prova e Pianificazione Invio")
 
     t1, t2 = st.columns(2)
@@ -1081,7 +1085,6 @@ elif pagina == "2. Lista Automazioni":
                 with c4:
                     st.caption(f"Lista: {row.get('Nome_File_Contatti', '')}")
 
-                # Modifica rapida parametri automazione
                 with st.form(f"edit_form_{id_auto}"):
                     ec1, ec2, ec3 = st.columns(3)
                     with ec1:
@@ -1102,7 +1105,6 @@ elif pagina == "2. Lista Automazioni":
                         else:
                             st.error(res.get("error"))
 
-                # Dettaglio log invii + reinvio singolo
                 if not log_df.empty and "ID_Automazione" in log_df.columns:
                     sub_log = log_df[log_df["ID_Automazione"].astype(str) == id_auto]
                     if sub_log.empty:
