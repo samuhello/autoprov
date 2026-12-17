@@ -246,6 +246,26 @@ def ensure_google_sheet_copy(file_obj: dict) -> str:
     return copied["id"]
 
 
+def upload_dataframe_as_sheet(df: pd.DataFrame, title: str, folder_id: str) -> dict:
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Contatti")
+    buf.seek(0)
+    media = MediaIoBaseUpload(
+        buf,
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        resumable=True,
+    )
+    meta = {
+        "name": title,
+        "parents": [folder_id],
+        "mimeType": "application/vnd.google-apps.spreadsheet",
+    }
+    created = drive_service.files().create(body=meta, media_body=media, fields="id, name").execute()
+    list_drive_files.clear()
+    return created
+
+
 def upload_image_to_drive(uploaded_file, folder_id: str):
     media = MediaIoBaseUpload(
         io.BytesIO(uploaded_file.getvalue()),
@@ -464,7 +484,6 @@ def build_photo_ateco_index(photo_files: list[dict]) -> dict[str, dict]:
 
 
 def match_photo_for_ateco(ateco_code: str, photo_index: dict[str, dict]) -> tuple[str, str, str]:
-    """Restituisce (file_id, file_name, match_label)."""
     digits = normalize_ateco_code(ateco_code)
     if len(digits) >= 6 and digits[:6] in photo_index:
         obj = photo_index[digits[:6]]
@@ -835,370 +854,44 @@ def inject_row_placeholders(html_str: str, row_dict: dict) -> str:
 
 
 # ==============================================================================
-# SEZIONE CONDIVISA: MAIL SOCI & MAIL PROSPECT
+# MOTORE UNICO: COMPOSIZIONE + PERSONALIZZAZIONE ATECO/OLLAMA + AUTOMAZIONE
 # ==============================================================================
-def render_segment_workflow(
-    segment: str,
+def render_composer_and_automation_page(
+    mode_key: str,
     contact_files: list[dict],
     photo_files: list[dict],
+    doc_files: list[dict],
+    saved_templates: list[dict],
     informative_text: str,
     docs_map: dict,
 ):
-    is_soci = segment == "SOCI"
-    titolo_sez = "Mail Soci" if is_soci else "Mail Prospect"
-    descr_sez = (
-        "Gestione liste Soci, assegnazione automatica foto ATECO e preparazione personalizzazione (anche con Ollama)."
-        if is_soci
-        else "Gestione liste Prospect, assegnazione automatica foto ATECO e preparazione personalizzazione (anche con Ollama)."
-    )
-
-    st.subheader(titolo_sez)
-    st.caption(descr_sez)
-
-    k_df = f"seg_df_{segment}"
-    k_prev = f"seg_prev_{segment}"
-    k_show_prev = f"seg_show_prev_{segment}"
-    k_ver = f"seg_ver_{segment}"
-    k_zones = f"seg_zones_{segment}"
-    k_instr = f"seg_instr_{segment}"
-    k_auto_photo = f"seg_autophoto_{segment}"
-
-    photo_index = build_photo_ateco_index(photo_files)
+    """
+    Motore identico per:
+      - 'COMPOSIZIONE' ("1. Composizione & Automazione")
+      - 'SOCI' ("Mail Soci")
+      - 'PROSPECT' ("Mail Prospect")
+    """
+    photo_options = {"— Nessuna immagine —": ""} | {f["name"]: f["id"] for f in photo_files}
+    photo_id_to_name = {v: k for k, v in photo_options.items()}
     photo_name_to_id = {f["name"]: f["id"] for f in photo_files}
-    photo_choices = [""] + sorted(photo_name_to_id.keys())
+    photo_index = build_photo_ateco_index(photo_files)
 
-    # 1. Caricamento lista
-    st.markdown("#### 1. Carica o seleziona la lista imprese")
-    c1, c2 = st.columns([1.4, 1.6])
-
-    selected_drive_obj = None
-    with c1:
-        list_opts = ["— Seleziona da Drive —"] + [f["name"] for f in contact_files]
-        chosen_drive = st.selectbox("Lista su Google Drive (Contatti)", list_opts, key=f"sel_drv_{segment}")
-        if chosen_drive != "— Seleziona da Drive —":
-            selected_drive_obj = next((f for f in contact_files if f["name"] == chosen_drive), None)
-            if st.button("Carica lista selezionata da Drive", key=f"btn_ld_drv_{segment}") and selected_drive_obj:
-                with st.spinner("Lettura lista da Drive..."):
-                    df_loaded = read_contacts_dataframe(selected_drive_obj)
-                st.session_state[k_df] = prepare_segment_dataframe(df_loaded)
-                st.session_state[k_show_prev] = False
-                st.success(f"Caricate {len(st.session_state[k_df])} righe da '{chosen_drive}'.")
-
-        master_tab_df = read_master_sheet_tab(segment)
-        if not master_tab_df.empty:
-            if st.button(f"Carica da scheda '{segment}' del Foglio Master", key=f"btn_ld_tab_{segment}"):
-                st.session_state[k_df] = prepare_segment_dataframe(master_tab_df)
-                st.session_state[k_show_prev] = False
-                st.success(f"Caricate {len(st.session_state[k_df])} righe dalla scheda {segment}.")
-
-    with c2:
-        up_file = st.file_uploader(
-            "Oppure carica file Excel (.xlsx) o CSV",
-            type=["xlsx", "xls", "csv"],
-            key=f"up_seg_{segment}",
-        )
-        save_to_drive_too = st.checkbox("Salva anche su Google Drive (cartella Contatti)", value=False, key=f"chk_updrv_{segment}")
-        if up_file is not None and st.button("Importa lista file", key=f"btn_imp_{segment}"):
-            if up_file.name.lower().endswith(".csv"):
-                df_file = pd.read_csv(io.BytesIO(up_file.getvalue()), dtype=str)
-            else:
-                df_file = pd.read_excel(io.BytesIO(up_file.getvalue()), dtype=str)
-            st.session_state[k_df] = prepare_segment_dataframe(df_file)
-            st.session_state[k_show_prev] = False
-            if save_to_drive_too and up_file.name.lower().endswith(".xlsx"):
-                upload_excel_as_sheet(up_file, FOLDER_CONTATTI)
-            st.success(f"Importate {len(st.session_state[k_df])} righe da '{up_file.name}'.")
-
-    df_current: pd.DataFrame | None = st.session_state.get(k_df)
-    if df_current is None or df_current.empty:
-        st.info(f"Carica o seleziona una lista imprese per **{titolo_sez}**.")
-        return
-
-    st.caption(f"Imprese caricate: **{len(df_current)}**")
-
-    # 2. Scelta dove mettere la personalizzazione + indicazioni Ollama + tasto Personalizza in automatico
-    st.markdown("---")
-    st.markdown("#### 2. Imposta personalizzazione (testo + foto ATECO)")
-
-    auto_photo_enabled = st.checkbox(
-        "Personalizza foto in automatico in base al codice ATECO (riutilizza la stessa foto per codici uguali)",
-        value=True,
-        key=f"auto_photo_{segment}",
-    )
-
-    st.markdown("**Dove applicare la personalizzazione testuale:**")
-    z_col1, z_col2, z_col3, z_col4, z_col5 = st.columns(5)
-    with z_col1:
-        opt_tutto = st.checkbox("Intero testo mail", value=False, key=f"z_all_{segment}")
-    with z_col2:
-        opt_intro = st.checkbox("Introduzione", value=False, disabled=opt_tutto, key=f"z_intro_{segment}")
-    with z_col3:
-        opt_corpo = st.checkbox("Singolo corpo", value=False, disabled=opt_tutto, key=f"z_corpo_{segment}")
-    with z_col4:
-        opt_box1 = st.checkbox("Box 1", value=True, disabled=opt_tutto, key=f"z_b1_{segment}")
-    with z_col5:
-        opt_box2 = st.checkbox("Box 2", value=False, disabled=opt_tutto, key=f"z_b2_{segment}")
-
-    zone_list = []
-    if opt_tutto:
-        zone_list = ["TUTTO"]
+    if mode_key == "SOCI":
+        st.markdown("### Mail Soci — Composizione, Personalizzazione ATECO & Automazione")
+        st.caption("Stesso editor completo di Composizione & Automazione, con personalizzazione automatica foto ATECO e testi (anche con Ollama) per i Soci.")
+        default_camp_name = "Campagna Soci"
+    elif mode_key == "PROSPECT":
+        st.markdown("### Mail Prospect — Composizione, Personalizzazione ATECO & Automazione")
+        st.caption("Stesso editor completo di Composizione & Automazione, con personalizzazione automatica foto ATECO e testi (anche con Ollama) per i Prospect.")
+        default_camp_name = "Campagna Prospect"
     else:
-        if opt_intro:
-            zone_list.append("INTRO")
-        if opt_corpo:
-            zone_list.append("CORPO")
-        if opt_box1:
-            zone_list.append("BOX_1")
-        if opt_box2:
-            zone_list.append("BOX_2")
-    zone_str = ";".join(zone_list)
+        default_camp_name = "Campagna Alpha"
 
-    default_instr = (
-        "Adatta il testo al settore del codice ATECO dell'impresa in modo chiaro e formale per un Socio Confeserfidi. "
-        "Non inventare tassi, agevolazioni o condizioni non indicate."
-        if is_soci
-        else "Adatta il testo al settore del codice ATECO dell'impresa in modo professionale e diretto per un potenziale cliente. "
-        "Non inventare offerte, tassi o promesse non indicate."
-    )
-    istruzioni_txt = st.text_area(
-        "Indicazioni precise per Ollama (verranno seguite per il testo personalizzato)",
-        value=default_instr,
-        height=95,
-        key=f"instr_area_{segment}",
-    )
-
-    if st.button("✨ Personalizza in automatico", type="primary", key=f"btn_perso_auto_{segment}"):
-        df_work = df_current.copy()
-        df_work["_Foto_Orig"] = df_work["Foto_ATECO_File"].astype(str)
-        df_work["_Match_Orig"] = df_work["Foto_Match"].astype(str)
-
-        # Di default tutte le imprese partono selezionate (casella flaggata)
-        df_work["Personalizza"] = True
-
-        if auto_photo_enabled:
-            matched_names = []
-            matched_labels = []
-            for code in df_work["Codice_ATECO"]:
-                _, fname, mlabel = match_photo_for_ateco(code, photo_index)
-                matched_names.append(fname)
-                matched_labels.append(mlabel)
-            df_work["Foto_ATECO_File"] = matched_names
-            df_work["Foto_Match"] = matched_labels
-
-        st.session_state[k_prev] = df_work
-        st.session_state[k_show_prev] = True
-        st.session_state[k_zones] = zone_str
-        st.session_state[k_instr] = istruzioni_txt.strip()
-        st.session_state[k_auto_photo] = auto_photo_enabled
-        st.session_state[k_ver] = st.session_state.get(k_ver, 0) + 1
-        st.rerun()
-
-    # 3. Anteprima lista con checkbox flaggate di default e scelta singole imprese
-    if not (st.session_state.get(k_show_prev) and k_prev in st.session_state):
-        return
-
-    st.markdown("---")
-    st.markdown("#### 3. Anteprima lista: scegli quali imprese personalizzare")
-    st.caption(
-        "Tutte le caselle sono già flaggate per impostazione predefinita. "
-        "Puoi spuntare o togliere la spunta alle singole imprese e modificare intestazione o foto."
-    )
-
-    df_prev: pd.DataFrame = st.session_state[k_prev]
-    ver = st.session_state.get(k_ver, 0)
-
-    b_all, b_none, _ = st.columns([1, 1, 3])
-    with b_all:
-        if st.button("☑️ Seleziona tutte", key=f"sel_all_{segment}"):
-            df_prev = df_prev.copy()
-            df_prev["Personalizza"] = True
-            st.session_state[k_prev] = df_prev
-            st.session_state[k_ver] = ver + 1
-            st.rerun()
-    with b_none:
-        if st.button("⬜ Deseleziona tutte", key=f"desel_all_{segment}"):
-            df_prev = df_prev.copy()
-            df_prev["Personalizza"] = False
-            st.session_state[k_prev] = df_prev
-            st.session_state[k_ver] = ver + 1
-            st.rerun()
-
-    vis_cols = ["Personalizza", "Intestazione", "Email", "Codice_ATECO", "Foto_ATECO_File", "Foto_Match"]
-    merged_photo_opts = sorted(set(photo_choices + [str(x) for x in df_prev["Foto_ATECO_File"].tolist() if str(x)]))
-
-    edited_df = st.data_editor(
-        df_prev[vis_cols],
-        hide_index=True,
-        use_container_width=True,
-        key=f"ed_list_{segment}_{ver}",
-        disabled=["Email", "Codice_ATECO", "Foto_Match"],
-        column_config={
-            "Personalizza": st.column_config.CheckboxColumn("Personalizza", default=True),
-            "Intestazione": st.column_config.TextColumn("Intestazione"),
-            "Foto_ATECO_File": st.column_config.SelectboxColumn("Foto ATECO", options=merged_photo_opts),
-        },
-    )
-
-    def build_updated_df() -> pd.DataFrame:
-        out = df_prev.copy()
-        for col in ["Personalizza", "Intestazione", "Foto_ATECO_File"]:
-            out[col] = edited_df[col].values
-
-        z_sel = st.session_state.get(k_zones, "")
-        ins_sel = st.session_state.get(k_instr, "")
-        p_flag = st.session_state.get(k_auto_photo, True)
-
-        for idx in out.index:
-            if bool(out.at[idx, "Personalizza"]):
-                out.at[idx, "Zone_AI"] = z_sel
-                out.at[idx, "Istruzioni_Ollama"] = ins_sel
-                if z_sel:
-                    out.at[idx, "Stato_AI"] = "DA_GENERARE"
-                elif p_flag:
-                    out.at[idx, "Stato_AI"] = "FOTO_ASSEGNATA"
-                else:
-                    out.at[idx, "Stato_AI"] = "NON_RICHIESTA"
-            else:
-                out.at[idx, "Foto_ATECO_File"] = out.at[idx, "_Foto_Orig"]
-                out.at[idx, "Foto_Match"] = out.at[idx, "_Match_Orig"]
-                out.at[idx, "Zone_AI"] = ""
-                out.at[idx, "Stato_AI"] = "NON_RICHIESTA"
-
-        return out.drop(columns=["_Foto_Orig", "_Match_Orig"], errors="ignore")
-
-    df_updated = build_updated_df()
-    n_sel = int(edited_df["Personalizza"].sum())
-    n_photo = int((edited_df["Foto_ATECO_File"].astype(str).str.strip() != "").sum())
-
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Imprese in lista", len(edited_df))
-    m2.metric("Flaggate da personalizzare", n_sel)
-    m3.metric("Con foto ATECO abbinata", n_photo)
-
-    # 4. Anteprima email + ritocco singolo per impresa
-    st.markdown("---")
-    st.markdown("#### 4. Anteprima email e ritocco singola impresa")
-    row_labels = [
-        f"{i + 1}. {r['Intestazione'] or r['Email']} — ATECO: {r['Codice_ATECO'] or 'n/d'} — Foto: {r['Foto_ATECO_File'] or 'nessuna'}"
-        for i, r in df_updated.iterrows()
-    ]
-    sel_i = st.selectbox("Seleziona un'impresa per anteprima e ritocco", range(len(row_labels)), format_func=lambda x: row_labels[x], key=f"sel_row_prev_{segment}")
-    cur_r = df_updated.iloc[sel_i].to_dict()
-
-    c_left, c_right = st.columns([1, 1.3])
-    with c_left:
-        ov_i = st.text_area("AI_Intro (opzionale)", value=str(cur_r.get("AI_Intro", "")), height=65, key=f"t_ai_i_{segment}_{sel_i}")
-        ov_c = st.text_area("AI_Corpo (opzionale)", value=str(cur_r.get("AI_Corpo", "")), height=65, key=f"t_ai_c_{segment}_{sel_i}")
-        ov_b1 = st.text_area("AI_Box_1 (opzionale)", value=str(cur_r.get("AI_Box_1", "")), height=65, key=f"t_ai_b1_{segment}_{sel_i}")
-        ov_b2 = st.text_area("AI_Box_2 (opzionale)", value=str(cur_r.get("AI_Box_2", "")), height=65, key=f"t_ai_b2_{segment}_{sel_i}")
-        ov_all = st.text_area("AI_Testo_Completo (opzionale)", value=str(cur_r.get("AI_Testo_Completo", "")), height=65, key=f"t_ai_all_{segment}_{sel_i}")
-
-        if st.button("Salva ritocco su questa impresa", key=f"btn_save_row_{segment}_{sel_i}"):
-            df_mod = st.session_state[k_prev].copy()
-            df_mod.at[sel_i, "AI_Intro"] = ov_i.strip()
-            df_mod.at[sel_i, "AI_Corpo"] = ov_c.strip()
-            df_mod.at[sel_i, "AI_Box_1"] = ov_b1.strip()
-            df_mod.at[sel_i, "AI_Box_2"] = ov_b2.strip()
-            df_mod.at[sel_i, "AI_Testo_Completo"] = ov_all.strip()
-            st.session_state[k_prev] = df_mod
-            st.success("Testo salvato per questa impresa.")
-            st.rerun()
-
-    with c_right:
-        temp_row = dict(cur_r)
-        temp_row["AI_Intro"] = ov_i.strip()
-        temp_row["AI_Corpo"] = ov_c.strip()
-        temp_row["AI_Box_1"] = ov_b1.strip()
-        temp_row["AI_Box_2"] = ov_b2.strip()
-        temp_row["AI_Testo_Completo"] = ov_all.strip()
-
-        raw_html, _ = build_email_html(
-            st.session_state["blocks"],
-            st.session_state["footer_logo_id"],
-            st.session_state["footer_logo_width_cm"],
-            informative_text,
-            docs_map,
-            override_row=temp_row,
-            photo_name_to_id=photo_name_to_id,
-        )
-        final_row_html = inject_row_placeholders(raw_html, temp_row)
-        components.html(final_row_html, height=580, scrolling=True)
-
-    # 5. Salvataggio su Foglio Master / esportazione / pianificazione automazione
-    st.markdown("---")
-    st.markdown("#### 5. Salva su Foglio Master o pianifica automazione")
-
-    s_col1, s_col2 = st.columns(2)
-    with s_col1:
-        if st.button(f"💾 Salva lista in scheda '{segment}' del Foglio Master", key=f"btn_save_master_{segment}"):
-            with st.spinner(f"Salvataggio scheda {segment}..."):
-                res = call_apps_script(
-                    {
-                        "action": "save_segment_list",
-                        "segment": segment,
-                        "rows": df_updated.to_dict(orient="records"),
-                    }
-                )
-            if res.get("ok"):
-                st.success(f"Salvati {res.get('saved', 0)} record nella scheda {segment}.")
-                st.session_state[k_df] = df_updated
-            else:
-                st.error(f"Errore salvataggio: {res.get('error')}")
-
-    with s_col2:
-        xlsx_buf = io.BytesIO()
-        with pd.ExcelWriter(xlsx_buf, engine="openpyxl") as writer:
-            df_updated.to_excel(writer, index=False, sheet_name=segment)
-        st.download_button(
-            f"⬇️ Scarica {segment} elaborata (.xlsx)",
-            data=xlsx_buf.getvalue(),
-            file_name=f"autoprov_{segment.lower()}_elaborata.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key=f"dl_xlsx_{segment}",
-        )
-
-
-# ==============================================================================
-# NAVIGAZIONE PRINCIPALE (MENU A SINISTRA)
-# ==============================================================================
-pagina = st.sidebar.radio(
-    "Menu autoprov",
-    [
-        "1. Composizione & Automazione",
-        "Mail Soci",
-        "Mail Prospect",
-        "2. Lista Automazioni",
-        "3. Gestione Trigger & Disiscritti",
-    ],
-)
-
-if st.sidebar.button("Aggiorna elenchi Drive"):
-    list_drive_files.clear()
-    read_google_doc_text.clear()
-    st.rerun()
-
-contact_files = list_drive_files(
-    FOLDER_CONTATTI,
-    "mimeType='application/vnd.google-apps.spreadsheet' or mimeType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'",
-)
-photo_files = list_drive_files(FOLDER_FOTO, "mimeType contains 'image/'")
-doc_files = list_drive_files(FOLDER_DOCUMENTI)
-saved_templates = list_drive_files(FOLDER_TESTI_MAIL, "mimeType='application/vnd.google-apps.document'")
-
-photo_options = {"— Nessuna immagine —": ""} | {f["name"]: f["id"] for f in photo_files}
-photo_id_to_name = {v: k for k, v in photo_options.items()}
-docs_map = {f["id"]: f for f in doc_files}
-informative_text = read_google_doc_text(get_informative_doc_id())
-
-# ==============================================================================
-# PAGINA 1: COMPOSIZIONE & AUTOMAZIONE
-# ==============================================================================
-if pagina == "1. Composizione & Automazione":
     with st.expander("📂 Ricarica un template salvato in precedenza (da Google Docs)", expanded=False):
         if saved_templates:
             tpl_map = {f["name"]: f["id"] for f in saved_templates}
-            sel_tpl_name = st.selectbox("Seleziona template salvato", list(tpl_map.keys()))
-            if st.button("Ricarica blocchi dal Google Doc"):
+            sel_tpl_name = st.selectbox("Seleziona template salvato", list(tpl_map.keys()), key=f"sel_tpl_{mode_key}")
+            if st.button("Ricarica blocchi dal Google Doc", key=f"btn_ld_tpl_{mode_key}"):
                 loaded = load_template_from_google_doc(tpl_map[sel_tpl_name])
                 if loaded and "blocks" in loaded:
                     st.session_state["blocks"] = loaded["blocks"]
@@ -1212,6 +905,7 @@ if pagina == "1. Composizione & Automazione":
         else:
             st.info("Nessun template salvato nella cartella Testi Mail su Drive.")
 
+    # --- 1. DESTINATARI, LISTE CONTATTI E LIBRERIA FOTO ---
     st.markdown("### 1. Destinatari, Liste Contatti e Libreria Foto")
     col_list, col_photo = st.columns(2)
 
@@ -1223,17 +917,17 @@ if pagina == "1. Composizione & Automazione":
         list_choices = ["— Nessuna lista (solo invio manuale A:) —", "➕ Carica nuova lista (.xlsx)"] + [
             f["name"] for f in contact_files
         ]
-        chosen_list = st.selectbox("Scegli lista contatti", list_choices)
+        chosen_list = st.selectbox("Scegli lista contatti", list_choices, key=f"chosen_list_{mode_key}")
 
         if chosen_list == "➕ Carica nuova lista (.xlsx)":
             st.info(
                 "**Come organizzare il file Excel:**\n"
-                "- **Riga 1 (intestazioni):** inserisci una colonna `Intestazione` (o `Nominativo`) e una colonna `Email`.\n"
+                "- **Riga 1 (intestazioni):** inserisci `Intestazione` (o `Nominativo`), `Email` e `Codice_ATECO` (o `ATECO`).\n"
                 "- **Più mail per lo stesso contatto:** puoi inserirle nella stessa cella separate da `;` (es. `a@x.it; b@x.it`) oppure aggiungere colonne `Email_2`, `PEC`, ecc.\n"
                 "- Il file viene caricato automaticamente su Drive e convertito in Foglio Google."
             )
-            up_xlsx = st.file_uploader("Carica file Excel (.xlsx)", type=["xlsx"])
-            if up_xlsx and st.button("Carica lista su Google Drive"):
+            up_xlsx = st.file_uploader("Carica file Excel (.xlsx)", type=["xlsx"], key=f"up_xlsx_{mode_key}")
+            if up_xlsx and st.button("Carica lista su Google Drive", key=f"btn_up_xlsx_{mode_key}"):
                 with st.spinner("Caricamento e conversione su Drive..."):
                     created = upload_excel_as_sheet(up_xlsx, FOLDER_CONTATTI)
                 st.success(f"Lista '{created['name']}' caricata su Drive!")
@@ -1244,7 +938,7 @@ if pagina == "1. Composizione & Automazione":
                 try:
                     contacts_df = read_contacts_dataframe(selected_contact_obj)
                     st.caption(f"Contatti rilevati (righe): **{len(contacts_df)}**")
-                    with st.expander("Anteprima contatti (prime 5 righe)"):
+                    with st.expander("Anteprima contatti (prime 5 righe)", key=f"exp_cnt_{mode_key}"):
                         st.dataframe(contacts_df.head(5), use_container_width=True)
                 except Exception as exc:
                     st.error(f"Impossibile leggere la lista: {exc}")
@@ -1254,10 +948,11 @@ if pagina == "1. Composizione & Automazione":
         photo_choice = st.selectbox(
             "Foto disponibili su Drive",
             ["➕ Carica nuova foto"] + [f["name"] for f in photo_files],
+            key=f"photo_choice_{mode_key}",
         )
         if photo_choice == "➕ Carica nuova foto":
-            up_img = st.file_uploader("Carica immagine (PNG/JPG)", type=["png", "jpg", "jpeg", "webp"])
-            if up_img and st.button("Carica foto su Google Drive"):
+            up_img = st.file_uploader("Carica immagine (PNG/JPG)", type=["png", "jpg", "jpeg", "webp"], key=f"up_img_{mode_key}")
+            if up_img and st.button("Carica foto su Google Drive", key=f"btn_up_img_{mode_key}"):
                 with st.spinner("Caricamento immagine su Drive..."):
                     created_img = upload_image_to_drive(up_img, FOLDER_FOTO)
                 st.success(f"Immagine '{created_img['name']}' caricata e resa visibile nelle email!")
@@ -1269,18 +964,211 @@ if pagina == "1. Composizione & Automazione":
 
     c_to, c_cc, c_sub = st.columns([1, 1, 1.4])
     with c_to:
-        to_manual = st.text_input("A: (singole email separate da virgola)", placeholder="cliente@esempio.it")
+        to_manual = st.text_input("A: (singole email separate da virgola)", placeholder="cliente@esempio.it", key=f"to_man_{mode_key}")
     with c_cc:
-        cc_manual = st.text_input("CC: (copia conoscenza)", placeholder="copia@confeserfidi.it")
+        cc_manual = st.text_input("CC: (copia conoscenza)", placeholder="copia@confeserfidi.it", key=f"cc_man_{mode_key}")
     with c_sub:
         st.session_state["mail_subject"] = st.text_input(
             "Oggetto della mail",
             value=st.session_state["mail_subject"],
             help="Puoi usare il segnaposto [intestazione nome lista]",
+            key=f"subj_{mode_key}",
         )
+
+    # --- PERSONALIZZAZIONE AUTOMATICA (ATECO FOTO + ZONE TESTUALI + OLLAMA + ANTEPRIMA FLAGGATA) ---
+    k_prev = f"perso_prev_{mode_key}"
+    k_show = f"perso_show_{mode_key}"
+    k_ver = f"perso_ver_{mode_key}"
+    k_zones = f"perso_zones_{mode_key}"
+    k_instr = f"perso_instr_{mode_key}"
+    k_photo_flag = f"perso_photo_{mode_key}"
+
+    with st.expander("✨ Personalizzazione Automatica (Codice ATECO -> Foto + Testi / Ollama)", expanded=(mode_key in ("SOCI", "PROSPECT"))):
+        st.caption(
+            "Scegli dove mettere la personalizzazione testuale e le indicazioni per Ollama, poi clicca **Personalizza in automatico**: "
+            "verranno abbinate le foto in base al codice ATECO e comparirà l'anteprima della lista con tutte le imprese flaggate di default."
+        )
+
+        auto_foto = st.checkbox(
+            "Personalizza foto in automatico in base al codice ATECO (stesso codice = foto riutilizzata)",
+            value=True,
+            key=f"chk_afoto_{mode_key}",
+        )
+
+        st.markdown("**Dove mettere la personalizzazione testuale:**")
+        pz1, pz2, pz3, pz4, pz5 = st.columns(5)
+        with pz1:
+            p_tutto = st.checkbox("Intero testo mail", value=False, key=f"pz_all_{mode_key}")
+        with pz2:
+            p_intro = st.checkbox("Introduzione", value=False, disabled=p_tutto, key=f"pz_intro_{mode_key}")
+        with pz3:
+            p_corpo = st.checkbox("Singolo corpo", value=False, disabled=p_tutto, key=f"pz_corpo_{mode_key}")
+        with pz4:
+            p_box1 = st.checkbox("Box 1", value=True, disabled=p_tutto, key=f"pz_b1_{mode_key}")
+        with pz5:
+            p_box2 = st.checkbox("Box 2", value=False, disabled=p_tutto, key=f"pz_b2_{mode_key}")
+
+        zone_scelte = []
+        if p_tutto:
+            zone_scelte = ["TUTTO"]
+        else:
+            if p_intro:
+                zone_scelte.append("INTRO")
+            if p_corpo:
+                zone_scelte.append("CORPO")
+            if p_box1:
+                zone_scelte.append("BOX_1")
+            if p_box2:
+                zone_scelte.append("BOX_2")
+        zone_effettive = ";".join(zone_scelte)
+
+        default_istruzioni = (
+            "Personalizza il testo per un'impresa socia Confeserfidi in base al settore del codice ATECO, "
+            "seguendo tono formale e senza inventare dati, tassi o agevolazioni non indicate."
+            if mode_key == "SOCI"
+            else "Personalizza il testo per una potenziale impresa cliente in base al settore del codice ATECO, "
+            "seguendo tono professionale e diretto e senza inventare offerte o promesse non indicate."
+        )
+        istruzioni_ollama = st.text_area(
+            "Indicazioni per Ollama (verranno usate per generare i testi nelle zone selezionate)",
+            value=default_istruzioni,
+            height=90,
+            key=f"txt_oll_{mode_key}",
+        )
+
+        if st.button("✨ Personalizza in automatico", type="primary", key=f"btn_perso_go_{mode_key}"):
+            if contacts_df.empty:
+                st.warning("Carica o seleziona prima una lista contatti qui sopra.")
+            else:
+                df_work = prepare_segment_dataframe(contacts_df)
+                df_work["_Foto_Orig"] = df_work["Foto_ATECO_File"].astype(str)
+                df_work["_Match_Orig"] = df_work["Foto_Match"].astype(str)
+
+                # Casella flaggata di default su tutte le imprese
+                df_work["Personalizza"] = True
+
+                if auto_foto:
+                    f_names = []
+                    f_matches = []
+                    for code in df_work["Codice_ATECO"]:
+                        _, fname, mlabel = match_photo_for_ateco(code, photo_index)
+                        f_names.append(fname)
+                        f_matches.append(mlabel)
+                    df_work["Foto_ATECO_File"] = f_names
+                    df_work["Foto_Match"] = f_matches
+
+                st.session_state[k_prev] = df_work
+                st.session_state[k_show] = True
+                st.session_state[k_zones] = zone_effettive
+                st.session_state[k_instr] = istruzioni_ollama.strip()
+                st.session_state[k_photo_flag] = auto_foto
+                st.session_state[k_ver] = st.session_state.get(k_ver, 0) + 1
+                st.rerun()
+
+    df_final_customized: pd.DataFrame | None = None
+    row_overrides_by_email: dict[str, dict] = {}
+
+    if st.session_state.get(k_show) and k_prev in st.session_state:
+        st.markdown("#### Anteprima lista: scegli quali imprese personalizzare")
+        st.caption(
+            "Tutte le imprese partono già flaggate di default. Puoi spuntare o togliere la spunta alle singole imprese, "
+            "cambiare l'intestazione o la foto ATECO, oppure ritoccare i testi di una singola impresa."
+        )
+        df_prev: pd.DataFrame = st.session_state[k_prev]
+        ver = st.session_state.get(k_ver, 0)
+
+        b_s1, b_s2, _ = st.columns([1, 1, 3])
+        with b_s1:
+            if st.button("☑️ Seleziona tutte", key=f"btn_all_{mode_key}"):
+                df_prev = df_prev.copy()
+                df_prev["Personalizza"] = True
+                st.session_state[k_prev] = df_prev
+                st.session_state[k_ver] = ver + 1
+                st.rerun()
+        with b_s2:
+            if st.button("⬜ Deseleziona tutte", key=f"btn_none_{mode_key}"):
+                df_prev = df_prev.copy()
+                df_prev["Personalizza"] = False
+                st.session_state[k_prev] = df_prev
+                st.session_state[k_ver] = ver + 1
+                st.rerun()
+
+        vis_cols = ["Personalizza", "Intestazione", "Email", "Codice_ATECO", "Foto_ATECO_File", "Foto_Match"]
+        photo_opts_list = sorted(set([""] + list(photo_name_to_id.keys()) + [str(x) for x in df_prev["Foto_ATECO_File"].tolist() if str(x)]))
+
+        edited_df = st.data_editor(
+            df_prev[vis_cols],
+            hide_index=True,
+            use_container_width=True,
+            key=f"ed_prev_{mode_key}_{ver}",
+            disabled=["Email", "Codice_ATECO", "Foto_Match"],
+            column_config={
+                "Personalizza": st.column_config.CheckboxColumn("Personalizza", default=True),
+                "Intestazione": st.column_config.TextColumn("Intestazione"),
+                "Foto_ATECO_File": st.column_config.SelectboxColumn("Foto ATECO", options=photo_opts_list),
+            },
+        )
+
+        df_out = df_prev.copy()
+        for col in ["Personalizza", "Intestazione", "Foto_ATECO_File"]:
+            df_out[col] = edited_df[col].values
+
+        z_s = st.session_state.get(k_zones, "")
+        ins_s = st.session_state.get(k_instr, "")
+        pf_s = st.session_state.get(k_photo_flag, True)
+
+        for idx in df_out.index:
+            if bool(df_out.at[idx, "Personalizza"]):
+                df_out.at[idx, "Zone_AI"] = z_s
+                df_out.at[idx, "Istruzioni_Ollama"] = ins_s
+                if z_s:
+                    df_out.at[idx, "Stato_AI"] = "DA_GENERARE"
+                elif pf_s:
+                    df_out.at[idx, "Stato_AI"] = "FOTO_ASSEGNATA"
+                else:
+                    df_out.at[idx, "Stato_AI"] = "NON_RICHIESTA"
+            else:
+                df_out.at[idx, "Foto_ATECO_File"] = df_out.at[idx, "_Foto_Orig"]
+                df_out.at[idx, "Foto_Match"] = df_out.at[idx, "_Match_Orig"]
+                df_out.at[idx, "Zone_AI"] = ""
+                df_out.at[idx, "Stato_AI"] = "NON_RICHIESTA"
+
+        df_final_customized = df_out.drop(columns=["_Foto_Orig", "_Match_Orig"], errors="ignore")
+
+        st.caption(
+            f"Imprese flaggate: **{int(edited_df['Personalizza'].sum())}/{len(edited_df)}** | "
+            f"Con foto ATECO: **{int((edited_df['Foto_ATECO_File'].astype(str).str.strip() != '').sum())}** | "
+            f"Zone testo: **{z_s or 'Nessuna (solo foto)'}**"
+        )
+
+        with st.expander("✍️ Personalizza testo di una singola impresa (opzionale)", expanded=False):
+            labels_imp = [f"{i + 1}. {r['Intestazione'] or r['Email']} (ATECO: {r['Codice_ATECO'] or 'n/d'})" for i, r in df_final_customized.iterrows()]
+            sel_imp_idx = st.selectbox("Scegli impresa", range(len(labels_imp)), format_func=lambda x: labels_imp[x], key=f"sel_imp_ov_{mode_key}")
+            imp_dict = df_final_customized.iloc[sel_imp_idx].to_dict()
+            o_intro = st.text_area("AI_Intro", value=str(imp_dict.get("AI_Intro", "")), height=60, key=f"ov_i_{mode_key}_{sel_imp_idx}")
+            o_corpo = st.text_area("AI_Corpo", value=str(imp_dict.get("AI_Corpo", "")), height=60, key=f"ov_c_{mode_key}_{sel_imp_idx}")
+            o_b1 = st.text_area("AI_Box_1", value=str(imp_dict.get("AI_Box_1", "")), height=60, key=f"ov_b1_{mode_key}_{sel_imp_idx}")
+            o_b2 = st.text_area("AI_Box_2", value=str(imp_dict.get("AI_Box_2", "")), height=60, key=f"ov_b2_{mode_key}_{sel_imp_idx}")
+            o_all = st.text_area("AI_Testo_Completo", value=str(imp_dict.get("AI_Testo_Completo", "")), height=60, key=f"ov_all_{mode_key}_{sel_imp_idx}")
+            if st.button("Salva ritocco impresa", key=f"btn_ov_save_{mode_key}_{sel_imp_idx}"):
+                df_mod = st.session_state[k_prev].copy()
+                df_mod.at[sel_imp_idx, "AI_Intro"] = o_intro.strip()
+                df_mod.at[sel_imp_idx, "AI_Corpo"] = o_corpo.strip()
+                df_mod.at[sel_imp_idx, "AI_Box_1"] = o_b1.strip()
+                df_mod.at[sel_imp_idx, "AI_Box_2"] = o_b2.strip()
+                df_mod.at[sel_imp_idx, "AI_Testo_Completo"] = o_all.strip()
+                st.session_state[k_prev] = df_mod
+                st.success("Ritocco salvato per l'impresa selezionata.")
+                st.rerun()
+
+        for _, r_item in df_final_customized.iterrows():
+            em_key = str(r_item.get("Email", "")).strip().lower()
+            if em_key:
+                row_overrides_by_email[em_key] = r_item.to_dict()
 
     st.markdown("---")
 
+    # --- 2. COMPOSIZIONE LAYOUT EMAIL (MISURE IN CM + FORMATTAZIONE SINGOLE PAROLE) ---
     st.markdown("### 2. Composizione Layout Email (Misure in cm + Formattazione singole parole)")
     st.caption(
         "Larghezza foglio email: ~17 cm. Usa **grassetto**, *corsivo*, __sottolineato__ sulle singole parole. "
@@ -1289,7 +1177,7 @@ if pagina == "1. Composizione & Automazione":
 
     add_c1, add_c2, add_c3, add_c4, add_c5 = st.columns(5)
     with add_c1:
-        if st.button("➕ Aggiungi Corpo"):
+        if st.button("➕ Aggiungi Corpo", key=f"add_corpo_{mode_key}"):
             n = sum(1 for b in st.session_state["blocks"] if b["type"] == "text") + 1
             st.session_state["blocks"].append(
                 {
@@ -1312,7 +1200,7 @@ if pagina == "1. Composizione & Automazione":
             )
             st.rerun()
     with add_c2:
-        if st.button("➕ Aggiungi IMG"):
+        if st.button("➕ Aggiungi IMG", key=f"add_img_{mode_key}"):
             n = sum(1 for b in st.session_state["blocks"] if b["type"] == "image") + 1
             st.session_state["blocks"].append(
                 {
@@ -1331,7 +1219,7 @@ if pagina == "1. Composizione & Automazione":
             )
             st.rerun()
     with add_c3:
-        if st.button("➕ Aggiungi Box / Linea"):
+        if st.button("➕ Aggiungi Box / Linea", key=f"add_box_{mode_key}"):
             st.session_state["blocks"].append(
                 {
                     "id": f"box_{uuid.uuid4().hex[:6]}",
@@ -1354,7 +1242,7 @@ if pagina == "1. Composizione & Automazione":
             )
             st.rerun()
     with add_c4:
-        if st.button("➕ Aggiungi Tasto (CTA)"):
+        if st.button("➕ Aggiungi Tasto (CTA)", key=f"add_btn_{mode_key}"):
             st.session_state["blocks"].append(
                 {
                     "id": f"btn_{uuid.uuid4().hex[:6]}",
@@ -1376,7 +1264,7 @@ if pagina == "1. Composizione & Automazione":
             )
             st.rerun()
     with add_c5:
-        if st.button("🔄 Ripristina layout base"):
+        if st.button("🔄 Ripristina layout base", key=f"reset_blk_{mode_key}"):
             st.session_state["blocks"] = default_blocks()
             st.rerun()
 
@@ -1385,12 +1273,12 @@ if pagina == "1. Composizione & Automazione":
     with ed_col:
         blocks = st.session_state["blocks"]
         for i, blk in enumerate(blocks):
-            with st.expander(f"{i + 1}. {blk['label']}", expanded=(i < 3)):
+            with st.expander(f"{i + 1}. {blk['label']}", expanded=(i < 3), key=f"exp_blk_{mode_key}_{blk['id']}"):
                 m1, m2, m3, m4 = st.columns([1, 1, 2, 1])
                 with m1:
                     st.button(
                         "⬆️ Su",
-                        key=f"up_{blk['id']}",
+                        key=f"up_{mode_key}_{blk['id']}",
                         on_click=move_block_up,
                         args=(i,),
                         disabled=(i == 0),
@@ -1398,7 +1286,7 @@ if pagina == "1. Composizione & Automazione":
                 with m2:
                     st.button(
                         "⬇️ Giù",
-                        key=f"dn_{blk['id']}",
+                        key=f"dn_{mode_key}_{blk['id']}",
                         on_click=move_block_down,
                         args=(i,),
                         disabled=(i == len(blocks) - 1),
@@ -1418,12 +1306,12 @@ if pagina == "1. Composizione & Automazione":
                             "right": "Destra",
                             "libero": "Libero (usa cm da sinistra)",
                         }[x],
-                        key=f"al_{blk['id']}",
+                        key=f"al_{mode_key}_{blk['id']}",
                     )
                 with m4:
                     st.button(
                         "🗑️",
-                        key=f"del_{blk['id']}",
+                        key=f"del_{mode_key}_{blk['id']}",
                         on_click=delete_block,
                         args=(i,),
                     )
@@ -1436,7 +1324,7 @@ if pagina == "1. Composizione & Automazione":
                         16.0,
                         float(blk.get("pos_x_cm", 0.0)),
                         0.2,
-                        key=f"px_{blk['id']}",
+                        key=f"px_{mode_key}_{blk['id']}",
                     )
                 with p2:
                     blk["margin_top_cm"] = st.number_input(
@@ -1445,7 +1333,7 @@ if pagina == "1. Composizione & Automazione":
                         15.0,
                         float(blk.get("margin_top_cm", 0.2)),
                         0.2,
-                        key=f"mt_{blk['id']}",
+                        key=f"mt_{mode_key}_{blk['id']}",
                     )
                 with p3:
                     blk["margin_bottom_cm"] = st.number_input(
@@ -1454,7 +1342,7 @@ if pagina == "1. Composizione & Automazione":
                         10.0,
                         float(blk.get("margin_bottom_cm", 0.2)),
                         0.2,
-                        key=f"mb_{blk['id']}",
+                        key=f"mb_{mode_key}_{blk['id']}",
                     )
                 with p4:
                     default_w = float(blk.get("width_cm", 10.0 if blk["type"] in ("logo", "image") else 16.5))
@@ -1464,7 +1352,7 @@ if pagina == "1. Composizione & Automazione":
                         17.0,
                         min(17.0, max(1.0, default_w)),
                         0.2,
-                        key=f"w_{blk['id']}",
+                        key=f"w_{mode_key}_{blk['id']}",
                     )
                 with p5:
                     blk["height_cm"] = st.number_input(
@@ -1473,7 +1361,7 @@ if pagina == "1. Composizione & Automazione":
                         20.0,
                         float(blk.get("height_cm", 0.0)),
                         0.2,
-                        key=f"h_{blk['id']}",
+                        key=f"h_{mode_key}_{blk['id']}",
                     )
 
                 if blk["type"] in ("logo", "image"):
@@ -1482,7 +1370,7 @@ if pagina == "1. Composizione & Automazione":
                         "Seleziona immagine da Drive",
                         list(photo_options.keys()),
                         index=list(photo_options.keys()).index(cur_name) if cur_name in photo_options else 0,
-                        key=f"imgsel_{blk['id']}",
+                        key=f"imgsel_{mode_key}_{blk['id']}",
                     )
                     blk["file_id"] = photo_options[sel_p]
                     blk["file_name"] = sel_p
@@ -1492,7 +1380,7 @@ if pagina == "1. Composizione & Automazione":
                         "Testo (usa **grassetto**, *corsivo*, __sottolineato__ sulle singole parole)",
                         value=blk.get("text", ""),
                         height=100,
-                        key=f"txt_{blk['id']}",
+                        key=f"txt_{mode_key}_{blk['id']}",
                     )
                     f1, f2, f3, f4 = st.columns(4)
                     with f1:
@@ -1508,7 +1396,7 @@ if pagina == "1. Composizione & Automazione":
                             "Font",
                             fonts,
                             index=fonts.index(cur_ff) if cur_ff in fonts else 0,
-                            key=f"ff_{blk['id']}",
+                            key=f"ff_{mode_key}_{blk['id']}",
                         )
                     with f2:
                         blk["font_size"] = st.number_input(
@@ -1516,19 +1404,19 @@ if pagina == "1. Composizione & Automazione":
                             10,
                             48,
                             int(blk.get("font_size", 15)),
-                            key=f"fs_{blk['id']}",
+                            key=f"fs_{mode_key}_{blk['id']}",
                         )
                     with f3:
                         blk["color"] = st.color_picker(
                             "Colore testo",
                             blk.get("color", "#1E293B"),
-                            key=f"col_{blk['id']}",
+                            key=f"col_{mode_key}_{blk['id']}",
                         )
                     with f4:
                         blk["bg_color"] = st.color_picker(
                             "Sfondo",
                             blk.get("bg_color", "#FFFFFF"),
-                            key=f"bg_{blk['id']}",
+                            key=f"bg_{mode_key}_{blk['id']}",
                         )
 
                 elif blk["type"] == "box":
@@ -1536,42 +1424,42 @@ if pagina == "1. Composizione & Automazione":
                         "Tipo elemento",
                         ["box", "line"],
                         index=0 if blk.get("shape") == "box" else 1,
-                        key=f"sh_{blk['id']}",
+                        key=f"sh_{mode_key}_{blk['id']}",
                     )
                     if blk["shape"] == "box":
                         blk["text"] = st.text_area(
                             "Testo interno (supporta **grassetto**, *corsivo*, __sottolineato__)",
                             value=blk.get("text", ""),
                             height=65,
-                            key=f"btxt_{blk['id']}",
+                            key=f"btxt_{mode_key}_{blk['id']}",
                         )
                     bc1, bc2, bc3, bc4 = st.columns(4)
                     with bc1:
-                        blk["bg_color"] = st.color_picker("Sfondo", blk.get("bg_color", "#E3EEF8"), key=f"bbg_{blk['id']}")
+                        blk["bg_color"] = st.color_picker("Sfondo", blk.get("bg_color", "#E3EEF8"), key=f"bbg_{mode_key}_{blk['id']}")
                     with bc2:
-                        blk["border_color"] = st.color_picker("Bordo/Linea", blk.get("border_color", "#0F4C81"), key=f"bbd_{blk['id']}")
+                        blk["border_color"] = st.color_picker("Bordo/Linea", blk.get("border_color", "#0F4C81"), key=f"bbd_{mode_key}_{blk['id']}")
                     with bc3:
-                        blk["text_color"] = st.color_picker("Testo", blk.get("text_color", "#0F2942"), key=f"btc_{blk['id']}")
+                        blk["text_color"] = st.color_picker("Testo", blk.get("text_color", "#0F2942"), key=f"btc_{mode_key}_{blk['id']}")
                     with bc4:
-                        blk["border_width"] = st.number_input("Spessore (px)", 1, 10, int(blk.get("border_width", 2)), key=f"bbw_{blk['id']}")
+                        blk["border_width"] = st.number_input("Spessore (px)", 1, 10, int(blk.get("border_width", 2)), key=f"bbw_{mode_key}_{blk['id']}")
 
                 elif blk["type"] == "button":
-                    blk["text"] = st.text_input("Testo del tasto", value=blk.get("text", "Clicca qui"), key=f"bt_{blk['id']}")
+                    blk["text"] = st.text_input("Testo del tasto", value=blk.get("text", "Clicca qui"), key=f"bt_{mode_key}_{blk['id']}")
                     bt1, bt2 = st.columns(2)
                     with bt1:
-                        blk["bg_color"] = st.color_picker("Sfondo tasto", blk.get("bg_color", "#0F4C81"), key=f"btbg_{blk['id']}")
+                        blk["bg_color"] = st.color_picker("Sfondo tasto", blk.get("bg_color", "#0F4C81"), key=f"btbg_{mode_key}_{blk['id']}")
                     with bt2:
-                        blk["text_color"] = st.color_picker("Colore testo", blk.get("text_color", "#FFFFFF"), key=f"btfg_{blk['id']}")
+                        blk["text_color"] = st.color_picker("Colore testo", blk.get("text_color", "#FFFFFF"), key=f"btfg_{mode_key}_{blk['id']}")
 
                     blk["link_type"] = st.radio(
                         "Destinazione del tasto",
                         ["url", "drive_doc"],
                         format_func=lambda x: "Link URL personalizzato" if x == "url" else "Documento da cartella Drive",
                         horizontal=True,
-                        key=f"btlt_{blk['id']}",
+                        key=f"btlt_{mode_key}_{blk['id']}",
                     )
                     if blk["link_type"] == "url":
-                        blk["url"] = st.text_input("URL", value=blk.get("url", "https://"), key=f"btu_{blk['id']}")
+                        blk["url"] = st.text_input("URL", value=blk.get("url", "https://"), key=f"btu_{mode_key}_{blk['id']}")
                     else:
                         doc_opts = {"— Seleziona documento —": ""} | {f["name"]: f["id"] for f in doc_files}
                         doc_id_to_name = {v: k for k, v in doc_opts.items()}
@@ -1580,16 +1468,17 @@ if pagina == "1. Composizione & Automazione":
                             "Documento su Drive",
                             list(doc_opts.keys()),
                             index=list(doc_opts.keys()).index(cur_d) if cur_d in doc_opts else 0,
-                            key=f"btd_{blk['id']}",
+                            key=f"btd_{mode_key}_{blk['id']}",
                         )
                         blk["doc_id"] = doc_opts[sel_d]
 
-        with st.expander("Footer (Logo finale + Informative automatiche)", expanded=False):
+        with st.expander("Footer (Logo finale + Informative automatiche)", expanded=False, key=f"exp_ft_{mode_key}"):
             cur_fl = photo_id_to_name.get(st.session_state["footer_logo_id"], "— Nessuna immagine —")
             sel_fl = st.selectbox(
                 "Logo finale",
                 list(photo_options.keys()),
                 index=list(photo_options.keys()).index(cur_fl) if cur_fl in photo_options else 0,
+                key=f"sel_fl_{mode_key}",
             )
             st.session_state["footer_logo_id"] = photo_options[sel_fl]
             st.session_state["footer_logo_width_cm"] = st.number_input(
@@ -1598,19 +1487,25 @@ if pagina == "1. Composizione & Automazione":
                 15.0,
                 float(st.session_state["footer_logo_width_cm"]),
                 0.5,
+                key=f"fl_w_{mode_key}",
             )
             if informative_text:
                 st.success("File Google Doc 'Informative' collegato correttamente.")
             else:
                 st.warning("File Google Doc 'Informative' non trovato: condividilo con il Service Account o inserisci INFORMATIVE_DOC_ID nei Secrets.")
 
+    sample_ov = next(iter(row_overrides_by_email.values()), None)
     final_html, plain_preview = build_email_html(
         st.session_state["blocks"],
         st.session_state["footer_logo_id"],
         st.session_state["footer_logo_width_cm"],
         informative_text,
         docs_map,
+        override_row=sample_ov,
+        photo_name_to_id=photo_name_to_id,
     )
+    if sample_ov:
+        final_html = inject_row_placeholders(final_html, sample_ov)
 
     with prev_col:
         st.markdown("**Anteprima Live della Mail**")
@@ -1619,12 +1514,13 @@ if pagina == "1. Composizione & Automazione":
 
     st.markdown("---")
 
+    # --- 3. SALVATAGGIO TEMPLATE, MAIL DI PROVA E PIANIFICAZIONE INVIO ---
     st.markdown("### 3. Salvataggio Template, Mail di Prova e Pianificazione Invio")
 
     t1, t2 = st.columns(2)
     with t1:
-        tpl_title = st.text_input("Nome Template Google Doc da salvare su Drive", value=f"Template_{date.today().isoformat()}")
-        if st.button("💾 Salva template riutilizzabile su Google Docs"):
+        tpl_title = st.text_input("Nome Template Google Doc da salvare su Drive", value=f"Template_{date.today().isoformat()}", key=f"tpl_t_{mode_key}")
+        if st.button("💾 Salva template riutilizzabile su Google Docs", key=f"btn_save_tpl_{mode_key}"):
             state_payload = {
                 "subject": st.session_state["mail_subject"],
                 "blocks": st.session_state["blocks"],
@@ -1635,8 +1531,8 @@ if pagina == "1. Composizione & Automazione":
             st.success(f"Template salvato su Drive: [{saved['name']}]({saved['webViewLink']})")
 
     with t2:
-        test_email = st.text_input("Indirizzo per Mail di Prova", value=st.session_state.get("user_email", ""), placeholder="tua.mail@confeserfidi.it")
-        if st.button("🧪 Invia mail di prova ora"):
+        test_email = st.text_input("Indirizzo per Mail di Prova", value=st.session_state.get("user_email", ""), placeholder="tua.mail@confeserfidi.it", key=f"test_em_{mode_key}")
+        if st.button("🧪 Invia mail di prova ora", key=f"btn_send_test_{mode_key}"):
             if not test_email.strip():
                 st.warning("Inserisci un indirizzo email di prova.")
             else:
@@ -1659,15 +1555,16 @@ if pagina == "1. Composizione & Automazione":
     st.markdown("#### Pianifica Automazione (es. Campagna Alpha, Campagna Beta)")
     p1, p2, p3, p4 = st.columns(4)
     with p1:
-        camp_name = st.text_input("Nome Automazione / Campagna", value="Campagna Alpha")
+        camp_name = st.text_input("Nome Automazione / Campagna", value=default_camp_name, key=f"camp_n_{mode_key}")
     with p2:
-        start_d = st.date_input("Data inizio invio", value=date.today())
+        start_d = st.date_input("Data inizio invio", value=date.today(), key=f"start_d_{mode_key}")
     with p3:
-        send_t = st.time_input("Ora invio", value=time(9, 0))
+        send_t = st.time_input("Ora invio", value=time(9, 0), key=f"send_t_{mode_key}")
     with p4:
-        daily_n = st.number_input("Contatti (righe) al giorno", min_value=1, max_value=500, value=10)
+        daily_n = st.number_input("Contatti (righe) al giorno", min_value=1, max_value=500, value=10, key=f"daily_n_{mode_key}")
 
-    tot_contacts = len(contacts_df)
+    effective_df = df_final_customized if df_final_customized is not None else contacts_df
+    tot_contacts = len(effective_df)
     if tot_contacts > 0:
         days_needed = math.ceil(tot_contacts / max(1, int(daily_n)))
         est_end = start_d + timedelta(days=max(0, days_needed - 1))
@@ -1680,8 +1577,59 @@ if pagina == "1. Composizione & Automazione":
 
     b_auto, b_single = st.columns(2)
     with b_auto:
-        if st.button("🚀 Salva Google Doc e Avvia Automazione su Lista"):
-            if not selected_contact_obj:
+        if st.button("🚀 Salva Google Doc e Avvia Automazione su Lista", key=f"btn_start_auto_{mode_key}"):
+            if df_final_customized is not None and not df_final_customized.empty:
+                with st.spinner("Salvataggio lista personalizzata su Drive, Google Doc e attivazione automazione..."):
+                    if mode_key in ("SOCI", "PROSPECT"):
+                        call_apps_script(
+                            {
+                                "action": "save_segment_list",
+                                "segment": mode_key,
+                                "rows": df_final_customized.to_dict(orient="records"),
+                            }
+                        )
+                    base_title = selected_contact_obj["name"] if selected_contact_obj else f"{camp_name}_Lista"
+                    created_sheet = upload_dataframe_as_sheet(
+                        df_final_customized,
+                        f"{base_title}_{mode_key}_{datetime.now().strftime('%Y%m%d_%H%M')}",
+                        FOLDER_CONTATTI,
+                    )
+                    sheet_contact_id = created_sheet["id"]
+                    nome_lista_eff = created_sheet["name"]
+                    state_payload = {
+                        "subject": st.session_state["mail_subject"],
+                        "blocks": st.session_state["blocks"],
+                        "footer_logo_id": st.session_state["footer_logo_id"],
+                        "footer_logo_width_cm": st.session_state["footer_logo_width_cm"],
+                    }
+                    saved_doc = save_template_to_google_doc(f"{camp_name}_{date.today().isoformat()}", state_payload, plain_preview)
+                    res = call_apps_script(
+                        {
+                            "action": "upsert_automation",
+                            "automation": {
+                                "Nome_Campagna": camp_name,
+                                "ID_File_Contatti": sheet_contact_id,
+                                "Nome_File_Contatti": nome_lista_eff,
+                                "ID_Doc_Template": saved_doc["id"],
+                                "Oggetto": st.session_state["mail_subject"],
+                                "CC": cc_manual.strip(),
+                                "Stato": "Attiva",
+                                "Data_Inizio": start_d.isoformat(),
+                                "Ora_Invio": send_t.strftime("%H:%M"),
+                                "Contatti_Giorno": int(daily_n),
+                                "Contatti_Inviati": 0,
+                                "Totale_Contatti": int(tot_contacts),
+                                "Data_Fine_Stimata": est_end.isoformat(),
+                                "HTML_Body": final_html,
+                                "Link_Doc_Mail": saved_doc["webViewLink"],
+                            },
+                        }
+                    )
+                if res.get("ok"):
+                    st.success(f"Automazione '{camp_name}' attivata! (ID: {res.get('id_automazione')})")
+                else:
+                    st.error(f"Errore attivazione: {res.get('error')}")
+            elif not selected_contact_obj:
                 st.error("Seleziona prima una lista contatti dalla cartella Drive.")
             else:
                 with st.spinner("Salvataggio Doc su Drive e registrazione automazione..."):
@@ -1721,21 +1669,37 @@ if pagina == "1. Composizione & Automazione":
                     st.error(f"Errore attivazione: {res.get('error')}")
 
     with b_single:
-        if st.button("📨 Invia subito agli indirizzi manuali in 'A:'"):
+        if st.button("📨 Invia subito agli indirizzi manuali in 'A:'", key=f"btn_send_man_{mode_key}"):
             recipients = [e.strip() for e in re.split(r"[;,]+", to_manual) if "@" in e]
             if not recipients:
                 st.warning("Inserisci almeno un indirizzo email valido nel campo 'A:'.")
             else:
                 ok_count = 0
                 for rcpt in recipients:
+                    ov_item = row_overrides_by_email.get(rcpt.lower())
+                    if ov_item:
+                        h_rcpt, _ = build_email_html(
+                            st.session_state["blocks"],
+                            st.session_state["footer_logo_id"],
+                            st.session_state["footer_logo_width_cm"],
+                            informative_text,
+                            docs_map,
+                            override_row=ov_item,
+                            photo_name_to_id=photo_name_to_id,
+                        )
+                        h_rcpt = inject_row_placeholders(h_rcpt, ov_item)
+                        nom_val = str(ov_item.get("Intestazione", ""))
+                    else:
+                        h_rcpt = final_html
+                        nom_val = ""
                     r = call_apps_script(
                         {
                             "action": "send_direct_email",
                             "to": rcpt,
                             "cc": cc_manual.strip(),
                             "subject": st.session_state["mail_subject"],
-                            "html_body": final_html,
-                            "nominativo": "",
+                            "html_body": h_rcpt,
+                            "nominativo": nom_val,
                             "campaign": camp_name,
                         }
                     )
@@ -1748,14 +1712,52 @@ if pagina == "1. Composizione & Automazione":
 
 
 # ==============================================================================
-# SEZIONI MAIL SOCI & MAIL PROSPECT
+# NAVIGAZIONE PRINCIPALE (MENU A SINISTRA)
 # ==============================================================================
-elif pagina == "Mail Soci":
-    render_segment_workflow("SOCI", contact_files, photo_files, informative_text, docs_map)
+pagina = st.sidebar.radio(
+    "Menu autoprov",
+    [
+        "1. Composizione & Automazione",
+        "Mail Soci",
+        "Mail Prospect",
+        "2. Lista Automazioni",
+        "3. Gestione Trigger & Disiscritti",
+    ],
+)
 
-elif pagina == "Mail Prospect":
-    render_segment_workflow("PROSPECT", contact_files, photo_files, informative_text, docs_map)
+if st.sidebar.button("Aggiorna elenchi Drive"):
+    list_drive_files.clear()
+    read_google_doc_text.clear()
+    st.rerun()
 
+contact_files = list_drive_files(
+    FOLDER_CONTATTI,
+    "mimeType='application/vnd.google-apps.spreadsheet' or mimeType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'",
+)
+photo_files = list_drive_files(FOLDER_FOTO, "mimeType contains 'image/'")
+doc_files = list_drive_files(FOLDER_DOCUMENTI)
+saved_templates = list_drive_files(FOLDER_TESTI_MAIL, "mimeType='application/vnd.google-apps.document'")
+informative_text = read_google_doc_text(get_informative_doc_id())
+docs_map = {f["id"]: f for f in doc_files}
+
+# ==============================================================================
+# PAGINA 1 / MAIL SOCI / MAIL PROSPECT
+# ==============================================================================
+if pagina in ("1. Composizione & Automazione", "Mail Soci", "Mail Prospect"):
+    mode_map = {
+        "1. Composizione & Automazione": "COMPOSIZIONE",
+        "Mail Soci": "SOCI",
+        "Mail Prospect": "PROSPECT",
+    }
+    render_composer_and_automation_page(
+        mode_key=mode_map[pagina],
+        contact_files=contact_files,
+        photo_files=photo_files,
+        doc_files=doc_files,
+        saved_templates=saved_templates,
+        informative_text=informative_text,
+        docs_map=docs_map,
+    )
 
 # ==============================================================================
 # PAGINA 2: LISTA AUTOMAZIONI
