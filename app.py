@@ -2058,7 +2058,6 @@ else:
         st.info("Nessun indirizzo disiscritto al momento.")
     else:
         st.dataframe(unsub_df, use_container_width=True)
-```[cite: 1, 2, 3]
 
 ---
 
