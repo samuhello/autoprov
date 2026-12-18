@@ -21,6 +21,7 @@ FOLDER_CONTATTI = "1EwBgdUrJ4TOsoVlImvhBsN2TVhsYImum"
 FOLDER_FOTO = "1KoUiFpRjhNPwAWpP9n4VR_VhVk9ASzKz"
 FOLDER_DOCUMENTI = "1ruhf4g_UcczIciS85PmSUDpRm-8LIOED"
 FOLDER_TESTI_MAIL = "1x-gg1DotyebWezW1Ij4Gor-YWydSnGUx"
+FOLDER_FOTO_ATECO = "INSERISCI_ID_05_FOTO_ATECO"
 
 SCOPES = [
     "https://www.googleapis.com/auth/drive",
@@ -142,6 +143,15 @@ if auth_error:
 # ==============================================================================
 # FUNZIONI UTILITY DRIVE / SHEETS / DOCS / APPS SCRIPT / OLLAMA
 # ==============================================================================
+def get_foto_ateco_folder_id() -> str:
+    secret_id = str(st.secrets.get("FOLDER_FOTO_ATECO_ID", "")).strip()
+    if secret_id:
+        return secret_id
+    if FOLDER_FOTO_ATECO and not FOLDER_FOTO_ATECO.startswith("INSERISCI_ID_"):
+        return FOLDER_FOTO_ATECO.strip()
+    return FOLDER_FOTO
+
+
 def call_apps_script(payload: dict) -> dict:
     url = st.secrets.get("APPS_SCRIPT_WEBAPP_URL", "").strip()
     if not url:
@@ -195,6 +205,8 @@ def ollama_personalize_target(
 
 @st.cache_data(ttl=60, show_spinner=False)
 def list_drive_files(folder_id: str, extra_query: str = ""):
+    if not folder_id:
+        return []
     q = f"'{folder_id}' in parents and trashed = false"
     if extra_query:
         q += f" and ({extra_query})"
@@ -545,9 +557,6 @@ def match_photos_for_ateco(
     photo_index: dict[str, dict[str, dict]],
     num_photos: int = 1,
 ) -> tuple[str, str, str, str, str]:
-    """
-    Restituisce: (id1, name1, id2, name2, match_label)
-    """
     digits = normalize_ateco_code(ateco_code)
     div2 = digits[:2] if len(digits) >= 2 else ""
     bucket = photo_index.get(div2, {})
@@ -729,7 +738,6 @@ def cm_to_px(cm_val: float) -> int:
 
 
 def format_inline_text(raw_text: str) -> str:
-    """Converte **grassetto**, *corsivo*, __sottolineato__ e a capo in HTML inline."""
     text = str(raw_text or "")
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text, flags=re.DOTALL)
     text = re.sub(r"__(.+?)__", r"<u>\1</u>", text, flags=re.DOTALL)
@@ -903,7 +911,6 @@ def build_email_html(
             )
             plain_lines.append(f"[PULSANTE: {btn_text} -> {href}]")
 
-    # Se l'utente ha scelto 2 foto ATECO e non c'era un secondo blocco immagine nel layout, la aggiunge dopo il primo blocco immagine
     if eff_num_photos >= 2 and ov_foto2_id and image_slots_used < 2:
         w_px = max(20, cm_to_px(12.0))
         sections.append(
@@ -962,21 +969,17 @@ def render_composer_and_automation_page(
     mode_key: str,
     contact_files: list[dict],
     photo_files: list[dict],
+    ateco_photo_files: list[dict],
     doc_files: list[dict],
     saved_templates: list[dict],
     informative_text: str,
     docs_map: dict,
 ):
-    """
-    Motore identico per:
-      - 'COMPOSIZIONE' ("1. Composizione & Automazione")
-      - 'SOCI' ("Mail Soci")
-      - 'PROSPECT' ("Mail Prospect")
-    """
     photo_options = {"— Nessuna immagine —": ""} | {f["name"]: f["id"] for f in photo_files}
     photo_id_to_name = {v: k for k, v in photo_options.items()}
-    photo_name_to_id = {f["name"]: f["id"] for f in photo_files}
-    photo_index = build_photo_ateco_index(photo_files)
+    ateco_photo_name_to_id = {f["name"]: f["id"] for f in ateco_photo_files}
+    photo_name_to_id = {f["name"]: f["id"] for f in photo_files} | ateco_photo_name_to_id
+    photo_index = build_photo_ateco_index(ateco_photo_files)
 
     if mode_key == "SOCI":
         st.markdown("### Mail Soci — Composizione, Personalizzazione ATECO & Automazione")
@@ -1085,6 +1088,7 @@ def render_composer_and_automation_page(
             sel_img_obj = next((f for f in photo_files if f["name"] == photo_choice), None)
             if sel_img_obj:
                 st.image(drive_image_url(sel_img_obj["id"]), width=180, caption=sel_img_obj["name"])
+        st.caption(f"Cartella foto ATECO (`05_foto_ateco`): **{len(ateco_photo_files)}** file rilevati.")
 
     c_to, c_cc, c_sub = st.columns([1, 1, 1.4])
     with c_to:
@@ -1108,16 +1112,16 @@ def render_composer_and_automation_page(
     k_photo_flag = f"perso_photo_{mode_key}"
     k_num_photos = f"perso_num_photos_{mode_key}"
 
-    with st.expander("✨ Personalizzazione Automatica (Codice ATECO -> 1 o 2 Foto + Oggetto / Corpo / Box con Ollama)", expanded=(mode_key in ("SOCI", "PROSPECT"))):
+    with st.expander("✨ Personalizzazione Automatica (05_foto_ateco -> 1 o 2 Foto + Oggetto / Corpo / Box con Ollama)", expanded=(mode_key in ("SOCI", "PROSPECT"))):
         st.caption(
-            "Scegli quante foto ATECO includere (prime 2 cifre: es. `01` e `01.1`), quali blocchi personalizzare "
+            "Scegli quante foto ATECO includere da `05_foto_ateco` (prime 2 cifre: es. `01` e `01.1`), quali blocchi personalizzare "
             "(incluso **Oggetto**, **Corpo** e **Box**) e le indicazioni per Ollama."
         )
 
         pf1, pf2 = st.columns([2, 1])
         with pf1:
             auto_foto = st.checkbox(
-                "Personalizza foto in automatico in base al codice ATECO (prime 2 cifre: es. 01 e 01.1)",
+                "Personalizza foto in automatico da 05_foto_ateco (prime 2 cifre: es. 01 e 01.1)",
                 value=True,
                 key=f"chk_afoto_{mode_key}",
             )
@@ -1254,10 +1258,6 @@ def render_composer_and_automation_page(
 
     if st.session_state.get(k_show) and k_prev in st.session_state:
         st.markdown("#### Anteprima lista: scegli quali imprese personalizzare")
-        st.caption(
-            "Tutte le imprese partono già flaggate di default. Puoi modificare spunte, intestazione, "
-            "numero foto ATECO (0/1/2) e file foto (`XX` e `XX.1`), oppure generare i testi con Ollama."
-        )
         df_prev: pd.DataFrame = st.session_state[k_prev]
         ver = st.session_state.get(k_ver, 0)
 
@@ -1350,7 +1350,7 @@ def render_composer_and_automation_page(
         photo_opts_list = sorted(
             set(
                 [""]
-                + list(photo_name_to_id.keys())
+                + list(ateco_photo_name_to_id.keys())
                 + [str(x) for x in df_prev["Foto_ATECO_File"].tolist() if str(x)]
                 + [str(x) for x in df_prev["Foto_ATECO_File_2"].tolist() if str(x)]
             )
@@ -1435,13 +1435,8 @@ def render_composer_and_automation_page(
 
     st.markdown("---")
 
-    # --- 2. COMPOSIZIONE LAYOUT EMAIL (MISURE IN CM + FORMATTAZIONE SINGOLE PAROLE) ---
+    # --- 2. COMPOSIZIONE LAYOUT EMAIL ---
     st.markdown("### 2. Composizione Layout Email (Misure in cm + Formattazione singole parole)")
-    st.caption(
-        "Larghezza foglio email: ~17 cm. Usa **grassetto**, *corsivo*, __sottolineato__ sulle singole parole. "
-        "Imposta 'Da sx (cm)' o scegli allineamento rapido per spostare ogni elemento dove preferisci."
-    )
-
     add_c1, add_c2, add_c3, add_c4, add_c5 = st.columns(5)
     with add_c1:
         if st.button("➕ Aggiungi Corpo", key=f"add_corpo_{mode_key}"):
@@ -1543,21 +1538,9 @@ def render_composer_and_automation_page(
             with st.expander(f"{i + 1}. {blk['label']}", expanded=(i < 3), key=f"exp_blk_{mode_key}_{blk['id']}"):
                 m1, m2, m3, m4 = st.columns([1, 1, 2, 1])
                 with m1:
-                    st.button(
-                        "⬆️ Su",
-                        key=f"up_{mode_key}_{blk['id']}",
-                        on_click=move_block_up,
-                        args=(i,),
-                        disabled=(i == 0),
-                    )
+                    st.button("⬆️ Su", key=f"up_{mode_key}_{blk['id']}", on_click=move_block_up, args=(i,), disabled=(i == 0))
                 with m2:
-                    st.button(
-                        "⬇️ Giù",
-                        key=f"dn_{mode_key}_{blk['id']}",
-                        on_click=move_block_down,
-                        args=(i,),
-                        disabled=(i == len(blocks) - 1),
-                    )
+                    st.button("⬇️ Giù", key=f"dn_{mode_key}_{blk['id']}", on_click=move_block_down, args=(i,), disabled=(i == len(blocks) - 1))
                 with m3:
                     align_opts = ["left", "center", "right", "libero"]
                     cur_al = blk.get("align", "left")
@@ -1567,69 +1550,24 @@ def render_composer_and_automation_page(
                         "Allineamento",
                         align_opts,
                         index=align_opts.index(cur_al),
-                        format_func=lambda x: {
-                            "left": "Sinistra",
-                            "center": "Centro",
-                            "right": "Destra",
-                            "libero": "Libero (usa cm da sinistra)",
-                        }[x],
+                        format_func=lambda x: {"left": "Sinistra", "center": "Centro", "right": "Destra", "libero": "Libero (usa cm da sinistra)"}[x],
                         key=f"al_{mode_key}_{blk['id']}",
                     )
                 with m4:
-                    st.button(
-                        "🗑️",
-                        key=f"del_{mode_key}_{blk['id']}",
-                        on_click=delete_block,
-                        args=(i,),
-                    )
+                    st.button("🗑️", key=f"del_{mode_key}_{blk['id']}", on_click=delete_block, args=(i,))
 
                 p1, p2, p3, p4, p5 = st.columns(5)
                 with p1:
-                    blk["pos_x_cm"] = st.number_input(
-                        "Da sx (cm)",
-                        0.0,
-                        16.0,
-                        float(blk.get("pos_x_cm", 0.0)),
-                        0.2,
-                        key=f"px_{mode_key}_{blk['id']}",
-                    )
+                    blk["pos_x_cm"] = st.number_input("Da sx (cm)", 0.0, 16.0, float(blk.get("pos_x_cm", 0.0)), 0.2, key=f"px_{mode_key}_{blk['id']}")
                 with p2:
-                    blk["margin_top_cm"] = st.number_input(
-                        "Sopra (cm)",
-                        -3.0,
-                        15.0,
-                        float(blk.get("margin_top_cm", 0.2)),
-                        0.2,
-                        key=f"mt_{mode_key}_{blk['id']}",
-                    )
+                    blk["margin_top_cm"] = st.number_input("Sopra (cm)", -3.0, 15.0, float(blk.get("margin_top_cm", 0.2)), 0.2, key=f"mt_{mode_key}_{blk['id']}")
                 with p3:
-                    blk["margin_bottom_cm"] = st.number_input(
-                        "Sotto (cm)",
-                        0.0,
-                        10.0,
-                        float(blk.get("margin_bottom_cm", 0.2)),
-                        0.2,
-                        key=f"mb_{mode_key}_{blk['id']}",
-                    )
+                    blk["margin_bottom_cm"] = st.number_input("Sotto (cm)", 0.0, 10.0, float(blk.get("margin_bottom_cm", 0.2)), 0.2, key=f"mb_{mode_key}_{blk['id']}")
                 with p4:
                     default_w = float(blk.get("width_cm", 10.0 if blk["type"] in ("logo", "image") else 16.5))
-                    blk["width_cm"] = st.number_input(
-                        "Largh. (cm)",
-                        1.0,
-                        17.0,
-                        min(17.0, max(1.0, default_w)),
-                        0.2,
-                        key=f"w_{mode_key}_{blk['id']}",
-                    )
+                    blk["width_cm"] = st.number_input("Largh. (cm)", 1.0, 17.0, min(17.0, max(1.0, default_w)), 0.2, key=f"w_{mode_key}_{blk['id']}")
                 with p5:
-                    blk["height_cm"] = st.number_input(
-                        "Alt. (cm, 0=auto)",
-                        0.0,
-                        20.0,
-                        float(blk.get("height_cm", 0.0)),
-                        0.2,
-                        key=f"h_{mode_key}_{blk['id']}",
-                    )
+                    blk["height_cm"] = st.number_input("Alt. (cm, 0=auto)", 0.0, 20.0, float(blk.get("height_cm", 0.0)), 0.2, key=f"h_{mode_key}_{blk['id']}")
 
                 if blk["type"] in ("logo", "image"):
                     cur_name = photo_id_to_name.get(blk.get("file_id", ""), "— Nessuna immagine —")
@@ -1651,55 +1589,20 @@ def render_composer_and_automation_page(
                     )
                     f1, f2, f3, f4 = st.columns(4)
                     with f1:
-                        fonts = [
-                            "Arial, sans-serif",
-                            "Georgia, serif",
-                            "Verdana, sans-serif",
-                            "Tahoma, sans-serif",
-                            "'Trebuchet MS', sans-serif",
-                        ]
+                        fonts = ["Arial, sans-serif", "Georgia, serif", "Verdana, sans-serif", "Tahoma, sans-serif", "'Trebuchet MS', sans-serif"]
                         cur_ff = blk.get("font_family", fonts[0])
-                        blk["font_family"] = st.selectbox(
-                            "Font",
-                            fonts,
-                            index=fonts.index(cur_ff) if cur_ff in fonts else 0,
-                            key=f"ff_{mode_key}_{blk['id']}",
-                        )
+                        blk["font_family"] = st.selectbox("Font", fonts, index=fonts.index(cur_ff) if cur_ff in fonts else 0, key=f"ff_{mode_key}_{blk['id']}")
                     with f2:
-                        blk["font_size"] = st.number_input(
-                            "Dim. (px)",
-                            10,
-                            48,
-                            int(blk.get("font_size", 15)),
-                            key=f"fs_{mode_key}_{blk['id']}",
-                        )
+                        blk["font_size"] = st.number_input("Dim. (px)", 10, 48, int(blk.get("font_size", 15)), key=f"fs_{mode_key}_{blk['id']}")
                     with f3:
-                        blk["color"] = st.color_picker(
-                            "Colore testo",
-                            blk.get("color", "#1E293B"),
-                            key=f"col_{mode_key}_{blk['id']}",
-                        )
+                        blk["color"] = st.color_picker("Colore testo", blk.get("color", "#1E293B"), key=f"col_{mode_key}_{blk['id']}")
                     with f4:
-                        blk["bg_color"] = st.color_picker(
-                            "Sfondo",
-                            blk.get("bg_color", "#FFFFFF"),
-                            key=f"bg_{mode_key}_{blk['id']}",
-                        )
+                        blk["bg_color"] = st.color_picker("Sfondo", blk.get("bg_color", "#FFFFFF"), key=f"bg_{mode_key}_{blk['id']}")
 
                 elif blk["type"] == "box":
-                    blk["shape"] = st.selectbox(
-                        "Tipo elemento",
-                        ["box", "line"],
-                        index=0 if blk.get("shape") == "box" else 1,
-                        key=f"sh_{mode_key}_{blk['id']}",
-                    )
+                    blk["shape"] = st.selectbox("Tipo elemento", ["box", "line"], index=0 if blk.get("shape") == "box" else 1, key=f"sh_{mode_key}_{blk['id']}")
                     if blk["shape"] == "box":
-                        blk["text"] = st.text_area(
-                            "Testo interno (supporta **grassetto**, *corsivo*, __sottolineato__)",
-                            value=blk.get("text", ""),
-                            height=65,
-                            key=f"btxt_{mode_key}_{blk['id']}",
-                        )
+                        blk["text"] = st.text_area("Testo interno (supporta **grassetto**, *corsivo*, __sottolineato__)", value=blk.get("text", ""), height=65, key=f"btxt_{mode_key}_{blk['id']}")
                     bc1, bc2, bc3, bc4 = st.columns(4)
                     with bc1:
                         blk["bg_color"] = st.color_picker("Sfondo", blk.get("bg_color", "#E3EEF8"), key=f"bbg_{mode_key}_{blk['id']}")
@@ -1717,7 +1620,6 @@ def render_composer_and_automation_page(
                         blk["bg_color"] = st.color_picker("Sfondo tasto", blk.get("bg_color", "#0F4C81"), key=f"btbg_{mode_key}_{blk['id']}")
                     with bt2:
                         blk["text_color"] = st.color_picker("Colore testo", blk.get("text_color", "#FFFFFF"), key=f"btfg_{mode_key}_{blk['id']}")
-
                     blk["link_type"] = st.radio(
                         "Destinazione del tasto",
                         ["url", "drive_doc"],
@@ -1731,35 +1633,18 @@ def render_composer_and_automation_page(
                         doc_opts = {"— Seleziona documento —": ""} | {f["name"]: f["id"] for f in doc_files}
                         doc_id_to_name = {v: k for k, v in doc_opts.items()}
                         cur_d = doc_id_to_name.get(blk.get("doc_id", ""), "— Seleziona documento —")
-                        sel_d = st.selectbox(
-                            "Documento su Drive",
-                            list(doc_opts.keys()),
-                            index=list(doc_opts.keys()).index(cur_d) if cur_d in doc_opts else 0,
-                            key=f"btd_{mode_key}_{blk['id']}",
-                        )
+                        sel_d = st.selectbox("Documento su Drive", list(doc_opts.keys()), index=list(doc_opts.keys()).index(cur_d) if cur_d in doc_opts else 0, key=f"btd_{mode_key}_{blk['id']}")
                         blk["doc_id"] = doc_opts[sel_d]
 
         with st.expander("Footer (Logo finale + Informative automatiche)", expanded=False, key=f"exp_ft_{mode_key}"):
             cur_fl = photo_id_to_name.get(st.session_state["footer_logo_id"], "— Nessuna immagine —")
-            sel_fl = st.selectbox(
-                "Logo finale",
-                list(photo_options.keys()),
-                index=list(photo_options.keys()).index(cur_fl) if cur_fl in photo_options else 0,
-                key=f"sel_fl_{mode_key}",
-            )
+            sel_fl = st.selectbox("Logo finale", list(photo_options.keys()), index=list(photo_options.keys()).index(cur_fl) if cur_fl in photo_options else 0, key=f"sel_fl_{mode_key}")
             st.session_state["footer_logo_id"] = photo_options[sel_fl]
-            st.session_state["footer_logo_width_cm"] = st.number_input(
-                "Larghezza logo finale (cm)",
-                1.0,
-                15.0,
-                float(st.session_state["footer_logo_width_cm"]),
-                0.5,
-                key=f"fl_w_{mode_key}",
-            )
+            st.session_state["footer_logo_width_cm"] = st.number_input("Larghezza logo finale (cm)", 1.0, 15.0, float(st.session_state["footer_logo_width_cm"]), 0.5, key=f"fl_w_{mode_key}")
             if informative_text:
                 st.success("File Google Doc 'Informative' collegato correttamente.")
             else:
-                st.warning("File Google Doc 'Informative' non trovato: condividilo con il Service Account o inserisci INFORMATIVE_DOC_ID nei Secrets.")
+                st.warning("File Google Doc 'Informative' non trovato.")
 
     sample_ov = next(iter(row_overrides_by_email.values()), None)
     eff_num_photos_preview = int(st.session_state.get(k_num_photos, 1))
@@ -1788,7 +1673,6 @@ def render_composer_and_automation_page(
 
     # --- 3. SALVATAGGIO TEMPLATE, MAIL DI PROVA E PIANIFICAZIONE INVIO ---
     st.markdown("### 3. Salvataggio Template, Mail di Prova e Pianificazione Invio")
-
     t1, t2 = st.columns(2)
     with t1:
         tpl_title = st.text_input("Nome Template Google Doc da salvare su Drive", value=f"Template_{date.today().isoformat()}", key=f"tpl_t_{mode_key}")
@@ -2013,6 +1897,7 @@ contact_files = list_drive_files(
     "mimeType='application/vnd.google-apps.spreadsheet' or mimeType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'",
 )
 photo_files = list_drive_files(FOLDER_FOTO, "mimeType contains 'image/'")
+ateco_photo_files = list_drive_files(get_foto_ateco_folder_id(), "mimeType contains 'image/'")
 doc_files = list_drive_files(FOLDER_DOCUMENTI)
 saved_templates = list_drive_files(FOLDER_TESTI_MAIL, "mimeType='application/vnd.google-apps.document'")
 informative_text = read_google_doc_text(get_informative_doc_id())
@@ -2031,6 +1916,7 @@ if pagina in ("1. Composizione & Automazione", "Mail Soci", "Mail Prospect"):
         mode_key=mode_map[pagina],
         contact_files=contact_files,
         photo_files=photo_files,
+        ateco_photo_files=ateco_photo_files,
         doc_files=doc_files,
         saved_templates=saved_templates,
         informative_text=informative_text,
@@ -2172,4 +2058,908 @@ else:
         st.info("Nessun indirizzo disiscritto al momento.")
     else:
         st.dataframe(unsub_df, use_container_width=True)
-```[cite: 1]
+```[cite: 1, 2, 3]
+
+---
+
+### `Codice.gs` completo
+
+```javascript
+const CONFIG_DEFAULTS = {
+  MASTER_SPREADSHEET_ID: SpreadsheetApp.getActiveSpreadsheet().getId(),
+  FOLDER_FOTO_ID: "1KoUiFpRjhNPwAWpP9n4VR_VhVk9ASzKz",
+  FOLDER_FOTO_ATECO_ID: "INSERISCI_ID_05_FOTO_ATECO",
+  SENDER_EMAIL: "contatti@confeserfidi.it",
+  SENDER_NAME: "Confeserfidi",
+  DEFAULT_DAILY_LIMIT: 10,
+  TRIGGER_EVERY_MINUTES: 15
+};
+
+const SHEETS = {
+  AUTOMAZIONI: "Automazioni",
+  LOG_INVII: "Log_Invii",
+  DISISCRITTI: "Disiscritti",
+  CONFIGURAZIONE: "Configurazione",
+  SOCI: "SOCI",
+  PROSPECT: "PROSPECT"
+};
+
+const CONTACT_HEADERS = [
+  "Intestazione",
+  "Email",
+  "Codice_ATECO",
+  "Personalizza",
+  "Num_Foto_ATECO",
+  "Foto_ATECO_File",
+  "Foto_ATECO_File_2",
+  "Foto_Match",
+  "Stato_AI",
+  "Zone_AI",
+  "Istruzioni_Ollama",
+  "AI_Oggetto",
+  "AI_Testo_Completo",
+  "AI_Intro",
+  "AI_Corpo",
+  "AI_Box_1",
+  "AI_Box_2",
+  "Note"
+];
+
+function setupAutoprovMaster() {
+  const ss = getMasterSpreadsheet();
+  ensureSheetWithHeaders_(ss, SHEETS.AUTOMAZIONI, [
+    "ID_Automazione",
+    "Nome_Campagna",
+    "ID_File_Contatti",
+    "Nome_File_Contatti",
+    "ID_Doc_Template",
+    "Oggetto",
+    "CC",
+    "Stato",
+    "Data_Inizio",
+    "Ora_Invio",
+    "Contatti_Giorno",
+    "Contatti_Inviati",
+    "Totale_Contatti",
+    "Data_Fine_Stimata",
+    "Ultimo_Invio",
+    "HTML_Body",
+    "Link_Doc_Mail",
+    "Num_Foto_ATECO"
+  ]);
+
+  ensureSheetWithHeaders_(ss, SHEETS.LOG_INVII, [
+    "ID_Automazione",
+    "Nome_Campagna",
+    "Riga_Origine",
+    "Nominativo",
+    "Email",
+    "Stato",
+    "Data_Ora_Invio",
+    "Dettaglio_Errore",
+    "Link_Doc_Mail"
+  ]);
+
+  ensureSheetWithHeaders_(ss, SHEETS.DISISCRITTI, [
+    "Email",
+    "Data_Ora_Disiscrizione",
+    "Campagna_Origine",
+    "Note"
+  ]);
+
+  ensureSheetWithHeaders_(ss, SHEETS.CONFIGURAZIONE, [
+    "Chiave",
+    "Valore"
+  ]);
+
+  ensureSheetWithHeaders_(ss, SHEETS.SOCI, CONTACT_HEADERS);
+  ensureSheetWithHeaders_(ss, SHEETS.PROSPECT, CONTACT_HEADERS);
+
+  installCentralTrigger(CONFIG_DEFAULTS.TRIGGER_EVERY_MINUTES);
+  return { ok: true, message: "Foglio Master e trigger centrale inizializzati." };
+}
+
+function installCentralTrigger(everyMinutes) {
+  const mins = Number(everyMinutes) || CONFIG_DEFAULTS.TRIGGER_EVERY_MINUTES;
+  const triggers = ScriptApp.getProjectTriggers();
+  triggers.forEach(function(t) {
+    if (t.getHandlerFunction() === "runScheduledAutomations") {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+
+  ScriptApp.newTrigger("runScheduledAutomations")
+    .timeBased()
+    .everyMinutes(mins)
+    .create();
+
+  return { ok: true, everyMinutes: mins };
+}
+
+function clearAllProjectTriggers() {
+  const triggers = ScriptApp.getProjectTriggers();
+  triggers.forEach(function(t) {
+    ScriptApp.deleteTrigger(t);
+  });
+  return { ok: true, removed: triggers.length };
+}
+
+function doGet(e) {
+  const params = (e && e.parameter) || {};
+  if (params.action === "unsubscribe") {
+    const email = decodeURIComponent(params.email || "").trim().toLowerCase();
+    const campaign = decodeURIComponent(params.campaign || "Generica").trim();
+    const message = registerUnsubscribe_(email, campaign);
+    return HtmlService.createHtmlOutput(buildUnsubscribePage_(email, message))
+      .setTitle("Gestione Disiscrizione - autoprov");
+  }
+
+  return ContentService.createTextOutput(JSON.stringify({
+    ok: true,
+    service: "autoprov-engine",
+    triggersCount: ScriptApp.getProjectTriggers().length
+  })).setMimeType(ContentService.MimeType.JSON);
+}
+
+function doPost(e) {
+  try {
+    const raw = (e && e.postData && e.postData.contents) || "{}";
+    const payload = JSON.parse(raw);
+    const action = payload.action;
+
+    let result;
+    switch (action) {
+      case "setup":
+        result = setupAutoprovMaster();
+        break;
+      case "save_template_doc":
+        result = saveTemplateDoc_(payload);
+        break;
+      case "upsert_automation":
+        result = upsertAutomation_(payload.automation || {});
+        break;
+      case "save_segment_list":
+        result = saveSegmentList_(payload.segment || "SOCI", payload.rows || []);
+        break;
+      case "update_status":
+        result = updateAutomationStatus_(payload.id_automazione, payload.stato);
+        break;
+      case "delete_automation":
+        result = deleteAutomation_(payload.id_automazione);
+        break;
+      case "resend_contact":
+        result = resendSingleContact_(
+          payload.id_automazione,
+          payload.email,
+          payload.nominativo,
+          payload.riga_origine
+        );
+        break;
+      case "send_direct_email":
+        result = sendPersonalizedMail_({
+          to: payload.to,
+          cc: payload.cc || "",
+          subjectTemplate: payload.subject || "",
+          htmlTemplate: payload.html_body || "",
+          docId: payload.doc_id || "",
+          nominativo: payload.nominativo || "",
+          campaignName: payload.campaign || "Invio Diretto",
+          webAppUrl: ScriptApp.getService().getUrl(),
+          customFields: payload.custom_fields || {}
+        });
+        break;
+      case "run_now":
+        result = runScheduledAutomations(payload.id_automazione || null);
+        break;
+      case "reset_trigger":
+        result = installCentralTrigger(payload.every_minutes || CONFIG_DEFAULTS.TRIGGER_EVERY_MINUTES);
+        break;
+      case "remove_all_triggers":
+        result = clearAllProjectTriggers();
+        break;
+      default:
+        result = { ok: false, error: "Azione non riconosciuta: " + action };
+    }
+
+    return ContentService.createTextOutput(JSON.stringify(result))
+      .setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({
+      ok: false,
+      error: err.message || String(err)
+    })).setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+function saveSegmentList_(segment, rows) {
+  const segName = String(segment || "").toUpperCase() === "PROSPECT" ? SHEETS.PROSPECT : SHEETS.SOCI;
+  const ss = getMasterSpreadsheet();
+  const sheet = ensureSheetWithHeaders_(ss, segName, CONTACT_HEADERS);
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0];
+
+  if (sheet.getLastRow() > 1) {
+    sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).clearContent();
+  }
+
+  const list = Array.isArray(rows) ? rows : [];
+  if (list.length > 0) {
+    const matrix = list.map(function(item) {
+      return headers.map(function(h) {
+        const val = item[h];
+        if (val === true) return "TRUE";
+        if (val === false) return "FALSE";
+        return val !== undefined && val !== null ? String(val) : "";
+      });
+    });
+
+    const atecoColIdx = headers.indexOf("Codice_ATECO");
+    if (atecoColIdx !== -1) {
+      sheet.getRange(2, atecoColIdx + 1, matrix.length, 1).setNumberFormat("@");
+    }
+    sheet.getRange(2, 1, matrix.length, headers.length).setValues(matrix);
+  }
+
+  return { ok: true, sheet: segName, saved: list.length };
+}
+
+function saveTemplateDoc_(payload) {
+  const folderId = String(payload.folder_id || "1x-gg1DotyebWezW1Ij4Gor-YWydSnGUx").trim();
+  const safeTitle = String(payload.title || "").trim() ||
+    ("Template_" + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyyMMdd_HHmm"));
+  const plainText = String(payload.plain_preview || "");
+  const stateJson = JSON.stringify(payload.state_payload || {});
+
+  const doc = DocumentApp.create(safeTitle);
+  if (plainText.trim()) {
+    doc.getBody().setText(plainText);
+  }
+  doc.saveAndClose();
+
+  const file = DriveApp.getFileById(doc.getId());
+  file.setDescription(stateJson);
+
+  const targetFolder = DriveApp.getFolderById(folderId);
+  file.moveTo(targetFolder);
+
+  return {
+    ok: true,
+    id: file.getId(),
+    name: file.getName(),
+    webViewLink: file.getUrl()
+  };
+}
+
+function readDocFallbackHtml_(docId) {
+  const cleanId = String(docId || "").trim();
+  if (!cleanId) return "";
+  try {
+    const doc = DocumentApp.openById(cleanId);
+    const text = String(doc.getBody().getText() || "").trim();
+    if (!text) return "";
+    const escaped = text
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/\n/g, "<br>");
+    return '<div style="max-width:680px;margin:0 auto;background:#ffffff;border:1px solid #d6e4f0;border-radius:10px;padding:24px;font-family:Arial,sans-serif;color:#1e293b;line-height:1.5;">' + escaped + "</div>";
+  } catch (err) {
+    return "";
+  }
+}
+
+function runScheduledAutomations(targetAutomationId) {
+  const ss = getMasterSpreadsheet();
+  const autoSheet = ss.getSheetByName(SHEETS.AUTOMAZIONI);
+  if (!autoSheet) return { ok: false, error: "Scheda Automazioni mancante." };
+
+  const data = autoSheet.getDataRange().getValues();
+  if (data.length <= 1) return { ok: true, processed: 0 };
+
+  const headers = data[0];
+  const idx = mapHeaders_(headers);
+  const unsubscribedSet = getUnsubscribedSet_(ss);
+  const now = new Date();
+  const webAppUrl = ScriptApp.getService().getUrl();
+  let totalSentInRun = 0;
+
+  for (let r = 1; r < data.length; r++) {
+    const row = data[r];
+    const idAuto = String(row[idx.ID_Automazione] || "").trim();
+    if (!idAuto) continue;
+    if (targetAutomationId && idAuto !== targetAutomationId) continue;
+
+    const status = String(row[idx.Stato] || "").trim();
+    if (status !== "Attiva") continue;
+
+    if (!isDueNow_(now, row[idx.Data_Inizio], row[idx.Ora_Invio])) continue;
+
+    const dailyLimit = Math.max(1, Number(row[idx.Contatti_Giorno] || CONFIG_DEFAULTS.DEFAULT_DAILY_LIMIT));
+    const alreadySentToday = countSentToday_(ss, idAuto, now);
+    const remainingQuota = dailyLimit - alreadySentToday;
+    if (remainingQuota <= 0) continue;
+
+    const contactsFileId = String(row[idx.ID_File_Contatti] || "").trim();
+    const contacts = readContactsFromSpreadsheet_(contactsFileId);
+    const sentEmailsSet = getSentEmailsSet_(ss, idAuto);
+    const autoNumPhotos = idx.Num_Foto_ATECO !== undefined ? Number(row[idx.Num_Foto_ATECO] || 1) : 1;
+
+    let processedRowsToday = 0;
+    let totalSentOverall = Number(row[idx.Contatti_Inviati] || 0);
+
+    for (let c = 0; c < contacts.length; c++) {
+      if (processedRowsToday >= remainingQuota) break;
+
+      const contact = contacts[c];
+      const alreadyDone = contact.emails.length > 0 && contact.emails.every(function(em) {
+        return sentEmailsSet.indexOf(em.toLowerCase()) !== -1;
+      });
+      if (alreadyDone) continue;
+
+      for (let m = 0; m < contact.emails.length; m++) {
+        const emailAddr = contact.emails[m].trim();
+        if (!emailAddr) continue;
+
+        const lowerEmail = emailAddr.toLowerCase();
+        if (unsubscribedSet.indexOf(lowerEmail) !== -1) {
+          appendLog_(ss, {
+            idAutomazione: idAuto,
+            nomeCampagna: row[idx.Nome_Campagna],
+            rigaOrigine: contact.rowNumber,
+            nominativo: contact.nominativo,
+            email: emailAddr,
+            stato: "Saltata (Disiscritto)",
+            errore: "Indirizzo presente nella lista Disiscritti",
+            linkDoc: row[idx.Link_Doc_Mail] || ""
+          });
+          continue;
+        }
+
+        const cf = Object.assign({}, contact.customFields || {}, {
+          Num_Foto_ATECO: contact.customFields && contact.customFields.Num_Foto_ATECO !== ""
+            ? contact.customFields.Num_Foto_ATECO
+            : autoNumPhotos
+        });
+
+        const sendResult = sendPersonalizedMail_({
+          to: emailAddr,
+          cc: row[idx.CC] || "",
+          subjectTemplate: row[idx.Oggetto] || "",
+          htmlTemplate: row[idx.HTML_Body] || "",
+          docId: row[idx.ID_Doc_Template] || "",
+          nominativo: contact.nominativo,
+          campaignName: row[idx.Nome_Campagna] || "",
+          webAppUrl: webAppUrl,
+          customFields: cf
+        });
+
+        appendLog_(ss, {
+          idAutomazione: idAuto,
+          nomeCampagna: row[idx.Nome_Campagna],
+          rigaOrigine: contact.rowNumber,
+          nominativo: contact.nominativo,
+          email: emailAddr,
+          stato: sendResult.ok ? "Inviata" : "Fallita",
+          errore: sendResult.ok ? "" : sendResult.error,
+          linkDoc: row[idx.Link_Doc_Mail] || ""
+        });
+
+        if (sendResult.ok) {
+          sentEmailsSet.push(lowerEmail);
+          totalSentInRun++;
+        }
+      }
+
+      processedRowsToday++;
+      totalSentOverall++;
+    }
+
+    const totalContacts = Number(row[idx.Totale_Contatti] || contacts.length);
+    const newStatus = totalSentOverall >= totalContacts ? "Completata" : "Attiva";
+    const endEstimate = estimateEndDate_(now, Math.max(0, totalContacts - totalSentOverall), dailyLimit, row[idx.Ora_Invio]);
+
+    autoSheet.getRange(r + 1, idx.Contatti_Inviati + 1).setValue(totalSentOverall);
+    autoSheet.getRange(r + 1, idx.Stato + 1).setValue(newStatus);
+    autoSheet.getRange(r + 1, idx.Ultimo_Invio + 1).setValue(now);
+    autoSheet.getRange(r + 1, idx.Data_Fine_Stimata + 1).setValue(endEstimate);
+  }
+
+  return { ok: true, sentCount: totalSentInRun };
+}
+
+function resendSingleContact_(idAutomazione, email, nominativo, rigaOrigine) {
+  const ss = getMasterSpreadsheet();
+  const autoSheet = ss.getSheetByName(SHEETS.AUTOMAZIONI);
+  const data = autoSheet.getDataRange().getValues();
+  const idx = mapHeaders_(data[0]);
+  const webAppUrl = ScriptApp.getService().getUrl();
+
+  for (let r = 1; r < data.length; r++) {
+    if (String(data[r][idx.ID_Automazione]).trim() === String(idAutomazione).trim()) {
+      const row = data[r];
+      const sendResult = sendPersonalizedMail_({
+        to: email,
+        cc: row[idx.CC] || "",
+        subjectTemplate: row[idx.Oggetto] || "",
+        htmlTemplate: row[idx.HTML_Body] || "",
+        docId: row[idx.ID_Doc_Template] || "",
+        nominativo: nominativo || "",
+        campaignName: row[idx.Nome_Campagna] || "",
+        webAppUrl: webAppUrl
+      });
+
+      appendLog_(ss, {
+        idAutomazione: idAutomazione,
+        nomeCampagna: row[idx.Nome_Campagna],
+        rigaOrigine: rigaOrigine || "",
+        nominativo: nominativo || "",
+        email: email,
+        stato: sendResult.ok ? "Inviata (Reinvio)" : "Fallita",
+        errore: sendResult.ok ? "" : sendResult.error,
+        linkDoc: row[idx.Link_Doc_Mail] || ""
+      });
+
+      return { ok: sendResult.ok, error: sendResult.error || "" };
+    }
+  }
+
+  return { ok: false, error: "Automazione non trovata." };
+}
+
+function getAtecoFolder_() {
+  const id = String(CONFIG_DEFAULTS.FOLDER_FOTO_ATECO_ID || "").trim();
+  if (id && id.indexOf("INSERISCI_ID_") !== 0) {
+    return DriveApp.getFolderById(id);
+  }
+  return DriveApp.getFolderById(CONFIG_DEFAULTS.FOLDER_FOTO_ID);
+}
+
+function resolveAtecoPhotoBlobs_(customFields) {
+  const cf = customFields || {};
+  const numPhotos = Number(cf.Num_Foto_ATECO !== undefined ? cf.Num_Foto_ATECO : 1);
+  if (numPhotos <= 0) return { blobs: [], names: [] };
+
+  const folder = getAtecoFolder_();
+  const files = folder.getFiles();
+  const mapByStem = {};
+
+  while (files.hasNext()) {
+    const f = files.next();
+    const fname = String(f.getName() || "").trim();
+    const dotIdx = fname.lastIndexOf(".");
+    const stem = (dotIdx > 0 ? fname.slice(0, dotIdx) : fname).toLowerCase();
+    mapByStem[stem] = f;
+  }
+
+  const atecoDigits = String(cf.Codice_ATECO || "").replace(/\D/g, "");
+  const div2 = atecoDigits.length >= 2 ? atecoDigits.slice(0, 2) : "";
+
+  const chosenFiles = [];
+  const chosenNames = [];
+
+  if (numPhotos >= 1) {
+    const f1 = (cf.Foto_ATECO_File && findFileByExactName_(folder, cf.Foto_ATECO_File)) ||
+      (div2 && mapByStem[div2]) ||
+      mapByStem["generica"] || null;
+    if (f1) {
+      chosenFiles.push(f1.getBlob().setName("ateco_1"));
+      chosenNames.push(f1.getName());
+    }
+  }
+
+  if (numPhotos >= 2) {
+    const f2 = (cf.Foto_ATECO_File_2 && findFileByExactName_(folder, cf.Foto_ATECO_File_2)) ||
+      (div2 && mapByStem[div2 + ".1"]) || null;
+    if (f2) {
+      chosenFiles.push(f2.getBlob().setName("ateco_2"));
+      chosenNames.push(f2.getName());
+    }
+  }
+
+  return { blobs: chosenFiles, names: chosenNames };
+}
+
+function findFileByExactName_(folder, name) {
+  const it = folder.getFilesByName(String(name).trim());
+  return it.hasNext() ? it.next() : null;
+}
+
+function sendPersonalizedMail_(opts) {
+  try {
+    const recipient = String(opts.to || "").trim();
+    if (!recipient || recipient.indexOf("@") === -1) {
+      return { ok: false, error: "Indirizzo destinatario non valido." };
+    }
+
+    const cf = opts.customFields || {};
+    const safeName = String(opts.nominativo || "").trim();
+    const subjectSource = String(cf.AI_Oggetto || "").trim() || String(opts.subjectTemplate || "");
+    const subject = applyPlaceholders_(subjectSource, safeName, cf);
+    const baseUrl = String(ScriptApp.getService().getUrl() || opts.webAppUrl || "").trim();
+    const unsubUrl = baseUrl
+      ? (baseUrl + "?action=unsubscribe&email=" + encodeURIComponent(recipient) + "&campaign=" + encodeURIComponent(opts.campaignName))
+      : "#";
+
+    let rawHtml = String(opts.htmlTemplate || "").trim();
+    if (!rawHtml && opts.docId) {
+      rawHtml = readDocFallbackHtml_(opts.docId);
+    }
+
+    let html = applyPlaceholders_(rawHtml, safeName, cf);
+
+    if (html.indexOf("{{UNSUBSCRIBE_URL}}") !== -1) {
+      html = html.split("{{UNSUBSCRIBE_URL}}").join(unsubUrl);
+    } else {
+      html += '<div style="margin-top:24px;padding-top:12px;border-top:1px solid #d6e4f0;font-size:12px;color:#5b738b;text-align:center;">Se non desideri più ricevere queste comunicazioni, <a href="' + unsubUrl + '" style="color:#0f4c81;">clicca qui per disiscriverti</a>.</div>';
+    }
+
+    const mailOptions = {
+      to: recipient,
+      subject: subject,
+      htmlBody: html,
+      name: CONFIG_DEFAULTS.SENDER_NAME,
+      replyTo: CONFIG_DEFAULTS.SENDER_EMAIL
+    };
+
+    if (opts.cc && String(opts.cc).trim()) {
+      mailOptions.cc = String(opts.cc).trim();
+    }
+
+    const photoPack = resolveAtecoPhotoBlobs_(cf);
+    if (photoPack.blobs.length > 0) {
+      const inlineImages = {};
+      photoPack.blobs.forEach(function(blob, i) {
+        inlineImages["ateco_photo_" + (i + 1)] = blob;
+      });
+      mailOptions.inlineImages = inlineImages;
+    }
+
+    MailApp.sendEmail(mailOptions);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message || String(err) };
+  }
+}
+
+function formatTextForHtml_(val) {
+  const s = String(val || "").trim();
+  if (!s) return "";
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/\r?\n/g, "<br>");
+}
+
+function applyPlaceholders_(text, nominativo, customFields) {
+  const cf = customFields || {};
+  let out = String(text || "")
+    .replace(/\[intestazione nome lista\]/gi, nominativo)
+    .replace(/\{\{nominativo\}\}/gi, nominativo)
+    .replace(/\{\{codice_ateco\}\}/gi, String(cf.Codice_ATECO || ""));
+
+  const replacements = {
+    "{{AI_OGGETTO}}": formatTextForHtml_(cf.AI_Oggetto),
+    "{{AI_TESTO_COMPLETO}}": formatTextForHtml_(cf.AI_Testo_Completo),
+    "{{AI_INTRO}}": formatTextForHtml_(cf.AI_Intro),
+    "{{AI_CORPO}}": formatTextForHtml_(cf.AI_Corpo),
+    "{{AI_BOX_1}}": formatTextForHtml_(cf.AI_Box_1),
+    "{{AI_BOX_2}}": formatTextForHtml_(cf.AI_Box_2)
+  };
+
+  Object.keys(replacements).forEach(function(token) {
+    if (out.indexOf(token) !== -1) {
+      out = out.split(token).join(replacements[token]);
+    }
+  });
+
+  return out;
+}
+
+function readContactsFromSpreadsheet_(spreadsheetId) {
+  const sheet = SpreadsheetApp.openById(spreadsheetId).getSheets()[0];
+  const values = sheet.getDataRange().getDisplayValues();
+  if (values.length <= 1) return [];
+
+  const rawHeaders = values[0].map(function(h) { return String(h || "").trim(); });
+  const headersLower = rawHeaders.map(function(h) { return h.toLowerCase(); });
+
+  const nameCol = headersLower.findIndex(function(h) {
+    return ["intestazione", "nominativo", "nome", "azienda", "ragione sociale"].indexOf(h) !== -1;
+  });
+  const emailCols = headersLower
+    .map(function(h, i) {
+      return (h.indexOf("mail") !== -1 || h.indexOf("pec") !== -1) ? i : -1;
+    })
+    .filter(function(i) {
+      return i !== -1;
+    });
+
+  const contacts = [];
+  for (let r = 1; r < values.length; r++) {
+    const row = values[r];
+    const nominativo = nameCol >= 0 ? String(row[nameCol] || "").trim() : String(row[0] || "").trim();
+    const rawEmails = [];
+
+    if (emailCols.length > 0) {
+      emailCols.forEach(function(cIdx) {
+        if (row[cIdx]) rawEmails.push(String(row[cIdx]));
+      });
+    } else {
+      row.forEach(function(cell) {
+        const s = String(cell || "");
+        if (s.indexOf("@") !== -1) rawEmails.push(s);
+      });
+    }
+
+    const emails = rawEmails
+      .join(";")
+      .split(/[;,\n]+/)
+      .map(function(e) { return e.trim(); })
+      .filter(function(e) { return e.indexOf("@") !== -1; });
+
+    const uniqueEmails = [];
+    emails.forEach(function(em) {
+      if (uniqueEmails.indexOf(em) === -1) uniqueEmails.push(em);
+    });
+
+    const rowMap = {};
+    rawHeaders.forEach(function(h, i) {
+      if (h) rowMap[h] = String(row[i] || "").trim();
+    });
+
+    if (nominativo || uniqueEmails.length > 0) {
+      contacts.push({
+        rowNumber: r + 1,
+        nominativo: nominativo,
+        emails: uniqueEmails,
+        customFields: {
+          Codice_ATECO: rowMap.Codice_ATECO || "",
+          Num_Foto_ATECO: rowMap.Num_Foto_ATECO || "",
+          Foto_ATECO_File: rowMap.Foto_ATECO_File || "",
+          Foto_ATECO_File_2: rowMap.Foto_ATECO_File_2 || "",
+          AI_Oggetto: rowMap.AI_Oggetto || "",
+          AI_Testo_Completo: rowMap.AI_Testo_Completo || "",
+          AI_Intro: rowMap.AI_Intro || "",
+          AI_Corpo: rowMap.AI_Corpo || "",
+          AI_Box_1: rowMap.AI_Box_1 || "",
+          AI_Box_2: rowMap.AI_Box_2 || ""
+        }
+      });
+    }
+  }
+  return contacts;
+}
+
+function upsertAutomation_(auto) {
+  const ss = getMasterSpreadsheet();
+  const sheet = ss.getSheetByName(SHEETS.AUTOMAZIONI);
+  const data = sheet.getDataRange().getValues();
+  const idx = mapHeaders_(data[0]);
+
+  const id = String(auto.ID_Automazione || ("AUTO_" + Utilities.getUuid().slice(0, 8))).trim();
+  const rowValues = [
+    id,
+    auto.Nome_Campagna || "",
+    auto.ID_File_Contatti || "",
+    auto.Nome_File_Contatti || "",
+    auto.ID_Doc_Template || "",
+    auto.Oggetto || "",
+    auto.CC || "",
+    auto.Stato || "Attiva",
+    auto.Data_Inizio || "",
+    auto.Ora_Invio || "09:00",
+    Number(auto.Contatti_Giorno || CONFIG_DEFAULTS.DEFAULT_DAILY_LIMIT),
+    Number(auto.Contatti_Inviati || 0),
+    Number(auto.Totale_Contatti || 0),
+    auto.Data_Fine_Stimata || "",
+    auto.Ultimo_Invio || "",
+    auto.HTML_Body || "",
+    auto.Link_Doc_Mail || "",
+    Number(auto.Num_Foto_ATECO !== undefined ? auto.Num_Foto_ATECO : 1)
+  ];
+
+  for (let r = 1; r < data.length; r++) {
+    if (String(data[r][idx.ID_Automazione]).trim() === id) {
+      sheet.getRange(r + 1, 1, 1, rowValues.length).setValues([rowValues]);
+      return { ok: true, id_automazione: id, updated: true };
+    }
+  }
+
+  sheet.appendRow(rowValues);
+  return { ok: true, id_automazione: id, created: true };
+}
+
+function updateAutomationStatus_(idAutomazione, newStatus) {
+  const ss = getMasterSpreadsheet();
+  const sheet = ss.getSheetByName(SHEETS.AUTOMAZIONI);
+  const data = sheet.getDataRange().getValues();
+  const idx = mapHeaders_(data[0]);
+
+  for (let r = 1; r < data.length; r++) {
+    if (String(data[r][idx.ID_Automazione]).trim() === String(idAutomazione).trim()) {
+      sheet.getRange(r + 1, idx.Stato + 1).setValue(newStatus);
+      return { ok: true };
+    }
+  }
+  return { ok: false, error: "Automazione non trovata." };
+}
+
+function deleteAutomation_(idAutomazione) {
+  const ss = getMasterSpreadsheet();
+  const sheet = ss.getSheetByName(SHEETS.AUTOMAZIONI);
+  const data = sheet.getDataRange().getValues();
+  const idx = mapHeaders_(data[0]);
+
+  for (let r = data.length - 1; r >= 1; r--) {
+    if (String(data[r][idx.ID_Automazione]).trim() === String(idAutomazione).trim()) {
+      sheet.deleteRow(r + 1);
+      return { ok: true };
+    }
+  }
+  return { ok: false, error: "Automazione non trovata." };
+}
+
+function registerUnsubscribe_(email, campaign) {
+  if (!email || email.indexOf("@") === -1) return "Indirizzo email non valido.";
+  const ss = getMasterSpreadsheet();
+  const set = getUnsubscribedSet_(ss);
+  if (set.indexOf(email) !== -1) return "Questo indirizzo risulta già disiscritto.";
+
+  const sheet = ss.getSheetByName(SHEETS.DISISCRITTI);
+  sheet.appendRow([email, new Date(), campaign, "Disiscrizione tramite link in email"]);
+  return "La tua disiscrizione è stata registrata correttamente.";
+}
+
+function buildUnsubscribePage_(email, message) {
+  const emailBox = email
+    ? '<p style="color:#475569;font-size:13px;"><strong>Indirizzo:</strong> ' + email + "</p>"
+    : "";
+  return (
+    '<!DOCTYPE html><html><body style="font-family:Arial,sans-serif;background:#f4f8fb;padding:40px;text-align:center;">' +
+    '<div style="max-width:480px;margin:auto;background:#ffffff;border-radius:10px;padding:32px;border:1px solid #d6e4f0;">' +
+    '<h2 style="color:#0f4c81;margin-top:0;">autoprov — Confeserfidi</h2>' +
+    '<p style="color:#1e293b;font-size:15px;">' + message + "</p>" +
+    emailBox +
+    "</div></body></html>"
+  );
+}
+
+function appendLog_(ss, entry) {
+  const sheet = ss.getSheetByName(SHEETS.LOG_INVII);
+  sheet.appendRow([
+    entry.idAutomazione,
+    entry.nomeCampagna,
+    entry.rigaOrigine,
+    entry.nominativo,
+    entry.email,
+    entry.stato,
+    new Date(),
+    entry.errore || "",
+    entry.linkDoc || ""
+  ]);
+}
+
+function countSentToday_(ss, idAutomazione, now) {
+  const sheet = ss.getSheetByName(SHEETS.LOG_INVII);
+  if (!sheet) return 0;
+  const data = sheet.getDataRange().getValues();
+  if (data.length <= 1) return 0;
+  const idx = mapHeaders_(data[0]);
+  const tz = Session.getScriptTimeZone();
+  const todayStr = Utilities.formatDate(now, tz, "yyyy-MM-dd");
+  const distinctRows = [];
+
+  for (let r = 1; r < data.length; r++) {
+    const row = data[r];
+    if (String(row[idx.ID_Automazione]).trim() !== String(idAutomazione).trim()) continue;
+    const stato = String(row[idx.Stato] || "");
+    if (stato.indexOf("Inviata") !== 0) continue;
+    const dt = row[idx.Data_Ora_Invio];
+    if (dt instanceof Date && Utilities.formatDate(dt, tz, "yyyy-MM-dd") === todayStr) {
+      const key = String(row[idx.Riga_Origine] || row[idx.Email]);
+      if (distinctRows.indexOf(key) === -1) distinctRows.push(key);
+    }
+  }
+  return distinctRows.length;
+}
+
+function getSentEmailsSet_(ss, idAutomazione) {
+  const list = [];
+  const sheet = ss.getSheetByName(SHEETS.LOG_INVII);
+  if (!sheet) return list;
+  const data = sheet.getDataRange().getValues();
+  if (data.length <= 1) return list;
+  const idx = mapHeaders_(data[0]);
+
+  for (let r = 1; r < data.length; r++) {
+    const row = data[r];
+    if (String(row[idx.ID_Automazione]).trim() === String(idAutomazione).trim()) {
+      const stato = String(row[idx.Stato] || "");
+      if (stato.indexOf("Inviata") === 0) {
+        const em = String(row[idx.Email] || "").trim().toLowerCase();
+        if (em && list.indexOf(em) === -1) list.push(em);
+      }
+    }
+  }
+  return list;
+}
+
+function getUnsubscribedSet_(ss) {
+  const list = [];
+  const sheet = ss.getSheetByName(SHEETS.DISISCRITTI);
+  if (!sheet) return list;
+  const data = sheet.getDataRange().getValues();
+  for (let r = 1; r < data.length; r++) {
+    const em = String(data[r][0] || "").trim().toLowerCase();
+    if (em && list.indexOf(em) === -1) list.push(em);
+  }
+  return list;
+}
+
+function isDueNow_(now, startDateVal, timeVal) {
+  const tz = Session.getScriptTimeZone();
+  const startDate = parseDate_(startDateVal);
+  if (startDate) {
+    const startDayStr = Utilities.formatDate(startDate, tz, "yyyy-MM-dd");
+    const todayStr = Utilities.formatDate(now, tz, "yyyy-MM-dd");
+    if (todayStr < startDayStr) return false;
+  }
+
+  const targetMinutes = parseTimeToMinutes_(timeVal);
+  if (targetMinutes === null) return true;
+  const currentMinutes = now.getHours() * 60 + now.getMinutes();
+  return currentMinutes >= targetMinutes;
+}
+
+function parseDate_(val) {
+  if (!val) return null;
+  if (val instanceof Date && !isNaN(val.getTime())) return val;
+  const d = new Date(val);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+function parseTimeToMinutes_(val) {
+  if (!val) return 9 * 60;
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    return val.getHours() * 60 + val.getMinutes();
+  }
+  const match = String(val).trim().match(/^(\d{1,2}):(\d{2})/);
+  if (!match) return null;
+  return Number(match[1]) * 60 + Number(match[2]);
+}
+
+function estimateEndDate_(now, remainingContacts, dailyLimit, timeVal) {
+  if (remainingContacts <= 0) return now;
+  const daysNeeded = Math.ceil(remainingContacts / Math.max(1, dailyLimit));
+  const end = new Date(now.getTime());
+  end.setDate(end.getDate() + Math.max(0, daysNeeded - 1));
+  const mins = parseTimeToMinutes_(timeVal);
+  if (mins !== null) {
+    end.setHours(Math.floor(mins / 60), mins % 60, 0, 0);
+  }
+  return end;
+}
+
+function getMasterSpreadsheet() {
+  return SpreadsheetApp.openById(CONFIG_DEFAULTS.MASTER_SPREADSHEET_ID);
+}
+
+function ensureSheetWithHeaders_(ss, sheetName, headers) {
+  let sheet = ss.getSheetByName(sheetName);
+  if (!sheet) {
+    sheet = ss.insertSheet(sheetName);
+  }
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(headers);
+  }
+  return sheet;
+}
+
+function mapHeaders_(headerRow) {
+  const map = {};
+  headerRow.forEach(function(h, i) {
+    const key = String(h || "").trim();
+    if (key) map[key] = i;
+  });
+  return map;
+}
