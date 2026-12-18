@@ -2062,7 +2062,7 @@ else:
 
 ### `Codice.gs` completo
 
-```javascript
+
 const CONFIG_DEFAULTS = {
   MASTER_SPREADSHEET_ID: SpreadsheetApp.getActiveSpreadsheet().getId(),
   FOLDER_FOTO_ID: "1KoUiFpRjhNPwAWpP9n4VR_VhVk9ASzKz",
